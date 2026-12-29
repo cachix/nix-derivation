@@ -8,7 +8,7 @@ repository = "https://github.com/cachix/nix-derivation"
 readme = "README.md"
 keywords = ["nix", "derivation", "aterm"]
 categories = ["parser-implementations", "data-structures"]
-exclude = ["/experiments/"]
+exclude = ["/experiments/", "/benches/compare.sh", "/benches/compare/"]
 
 [dependencies]
 base64 = "0.22"

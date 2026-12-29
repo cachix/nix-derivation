@@ -3,7 +3,7 @@
 Read, write, and hash Nix derivations in safe Rust. Calculate store paths
 without installing Nix or linking to its C++ libraries.
 
-[API reference](https://docs.rs/nix-derivation) · [Changelog](CHANGELOG.md) · [Migrating from 0.6](#migrating-from-06)
+[API reference](https://docs.rs/nix-derivation) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md) · [Migrating from 0.6](#migrating-from-06)
 
 ## Quick start
 
@@ -141,7 +141,54 @@ store database.
 - Replace the removed `antithesis` feature and driver with
   `cargo test --test properties`.
 
-## Tests and benchmarks
+## Benchmarks
+
+### Nix vs. `nix-derivation`
+
+We measured the CPU time to parse a `.drv` file from memory and serialize
+it back to ATerm. Both libraries produced identical canonical bytes on all
+eight inputs. Each time is the median of eight runs on one logical CPU of
+a shared AMD Ryzen 7 7840S running Linux.
+
+| Input | Bytes | Nix 2.35.6 | `nix-derivation` 0.7.0 | Nix time / Rust time |
+| --- | ---: | ---: | ---: | ---: |
+| `hello.drv` | 1764 | 14.00 µs | 10.60 µs | 1.32× |
+| `firefox.drv` | 16026 | 247.20 µs | 85.91 µs | 2.88× |
+| Generated 64 KiB | 65536 | 233.64 µs | 148.44 µs | 1.57× |
+| Structured attributes | 4196 | 240.74 µs | 118.42 µs | 2.03× |
+| 128 source paths | 15707 | 209.00 µs | 44.12 µs | 4.74× |
+| Fixed output | 514 | 4.51 µs | 4.81 µs | 0.94× |
+| Escaped strings | 486 | 3.80 µs | 3.26 µs | 1.17× |
+| Dynamic derivation | 255 | 2.23 µs | 1.89 µs | 1.18× |
+
+`nix-derivation` used less median CPU time on seven of eight inputs.
+For `firefox.drv`, Nix used **2.88× as much CPU time** for the round trip.
+Nix had the lower median on the fixed-output fixture, where the lead
+varied across runs.
+
+### Parsing and serialization
+
+These timings measure each operation separately. Serialization reuses a
+parsed derivation, so it benefits from cached structured JSON. The round
+trip above includes the cost of building that cache on the first write.
+
+| Input | Nix parse | Rust parse | Nix serialize | Rust serialize |
+| --- | ---: | ---: | ---: | ---: |
+| `hello.drv` | 10.51 µs | 7.92 µs | 2.93 µs | 2.19 µs |
+| `firefox.drv` | 161.75 µs | 37.86 µs | 80.97 µs | 8.75 µs |
+| Generated 64 KiB | 143.72 µs | 108.36 µs | 99.91 µs | 33.27 µs |
+| Structured attributes | 161.73 µs | 33.37 µs | 68.63 µs | 6.54 µs |
+| 128 source paths | 161.75 µs | 31.78 µs | 39.20 µs | 12.49 µs |
+| Fixed output | 1.83 µs | 3.32 µs | 2.42 µs | 1.26 µs |
+| Escaped strings | 2.29 µs | 2.14 µs | 1.09 µs | 0.75 µs |
+| Dynamic derivation | 1.62 µs | 1.45 µs | 0.27 µs | 0.22 µs |
+
+Run `./benches/compare.sh` from a checkout on Linux with Nix installed to
+generate both tables. Use `./benches/compare.sh --check` to verify the bytes
+without timing. The [benchmark guide](benches/README.md) also covers the
+Rust-only benchmarks, output hashing, allocation counts and earlier releases.
+
+## Tests
 
 `cargo test` runs the fixture and [property tests](tests/properties.rs).
 With Nix installed, it also compares paths, hashes, and serialized derivations
@@ -157,6 +204,3 @@ PROPTEST_CASES=4096 PROPTEST_RNG_SEED=700 cargo test --test properties
 [Proptest](https://docs.rs/proptest/) shrinks failures and saves seeds in
 `tests/properties.proptest-regressions`. Commit the seeds with the fix so
 future runs replay them.
-
-See the [benchmark guide](benches/README.md) for commands, fixtures, and
-historical comparisons with Nix, Lix, and Snix.
