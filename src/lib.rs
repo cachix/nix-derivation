@@ -16,13 +16,14 @@
 //!     .argument("printf built > $out")
 //!     .build()?;
 //!
-//! assert!(derivation.resolved_outputs()["out"].path.is_some());
+//! assert!(derivation.resolved_output("out").unwrap().path.is_some());
 //! # Ok::<(), nix_derivation::Error>(())
 //! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
@@ -36,16 +37,19 @@ pub mod hash;
 pub mod json;
 pub mod nixbase32;
 mod parser;
+mod resolution;
+mod rewrite;
 pub mod store_path;
 pub mod structured_attrs;
 mod write;
 
-pub use builder::{
-    DerivationBuilder, DynamicInputResolution, DynamicOutputReplacement, ExportReferencesGraph,
-    ValidatedDerivation,
+pub use builder::{DerivationBuilder, ExportReferencesGraph, OutputSpec, ValidatedDerivation};
+pub use derived_path::{
+    DerivedPath, DrvOutput, DrvOutputParseError, NamedOutputs, OutputName, OutputSelection,
+    SingleDerivedPath,
 };
-pub use derived_path::{DerivedPath, DrvOutput, DrvOutputParseError, SingleDerivedPath};
 pub use hash::{CAHash, ContentAddressMethod, HashAlgorithm, NixHash, NixHasher, hash_bytes};
+pub use resolution::{DynamicInputResolution, DynamicOutputReplacement, DynamicResolutionError};
 pub use store_path::{StoreDir, StorePath};
 pub use structured_attrs::{StructuredAttrs, StructuredAttrsFiles};
 
@@ -100,6 +104,46 @@ pub enum Error {
         /// Number of declared outputs.
         outputs: usize,
     },
+    /// Resolving an input-addressed path requires a caller-supplied input hash.
+    #[error("missing derivation modulo hash for {path}")]
+    MissingInputHash {
+        /// First unresolved input derivation.
+        path: StorePath,
+    },
+    /// A derivation mixes incompatible output declarations.
+    #[error("cannot mix {first:?} and {other:?} outputs")]
+    MixedOutputTypes {
+        /// Type of the first output.
+        first: DerivationType,
+        /// Conflicting output type.
+        other: DerivationType,
+    },
+    /// A declared input-addressed path differs from the computed path.
+    #[error("output {output:?} has path {actual}, expected {expected}")]
+    OutputPathMismatch {
+        /// Name of the conflicting output.
+        output: String,
+        /// Path in the derivation.
+        actual: String,
+        /// Computed path in the configured store.
+        expected: String,
+    },
+    /// The environment lacks a path for a declared output.
+    #[error("output {0:?} has no environment entry")]
+    MissingOutputEnvironment(String),
+    /// A declared output and its environment binding disagree.
+    #[error("output {output:?} has environment value {actual:?}, expected {expected:?}")]
+    OutputEnvironmentMismatch {
+        /// Output name.
+        output: String,
+        /// Value from the environment, with invalid UTF-8 replaced for diagnostics.
+        actual: String,
+        /// Computed path in the configured store.
+        expected: String,
+    },
+    /// A dynamic input was left unresolved.
+    #[error("missing realization for {0}")]
+    MissingDynamicOutput(SingleDerivedPath),
     /// A parsed derivation violates a semantic build invariant.
     #[error("invalid derivation: {0}")]
     InvalidDerivation(String),
@@ -120,6 +164,28 @@ pub enum InputResolutionError<E> {
         /// Error returned by the resolver callback.
         error: E,
     },
+}
+
+impl InputResolutionError<std::convert::Infallible> {
+    fn into_derivation_error(self) -> Error {
+        match self {
+            Self::Derivation(error) => error,
+            Self::Resolve { error, .. } => match error {},
+        }
+    }
+}
+
+fn missing_hash(_: &StorePath) -> Result<InputDerivationHash, ()> {
+    Err(())
+}
+
+impl InputResolutionError<()> {
+    fn missing_hash(self) -> Error {
+        match self {
+            Self::Derivation(error) => error,
+            Self::Resolve { path, .. } => Error::MissingInputHash { path },
+        }
+    }
 }
 
 /// A SHA-256 digest used by Nix's derivation-modulo hashing algorithm.
@@ -367,6 +433,29 @@ pub struct DerivationOutput {
     pub ca_hash: Option<CAHash>,
 }
 
+/// A resolved output borrowing paths and content addresses where possible.
+///
+/// Only a fixed output needs to allocate a path. A declared output with
+/// no known path is distinct from a missing output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedOutput<'a> {
+    /// Known path, borrowed for input-addressed outputs.
+    pub path: Option<Cow<'a, StorePath>>,
+    /// Expected content address for a fixed output.
+    pub ca_hash: Option<&'a CAHash>,
+}
+
+impl ResolvedOutput<'_> {
+    /// Take ownership of the path and content address.
+    #[must_use]
+    pub fn into_owned(self) -> DerivationOutput {
+        DerivationOutput {
+            path: self.path.map(Cow::into_owned),
+            ca_hash: self.ca_hash.cloned(),
+        }
+    }
+}
+
 /// One node in Nix's input-derivation trie.
 ///
 /// `outputs` are requested directly from this derivation. Each
@@ -596,13 +685,10 @@ impl Derivation {
         F: FnMut(&StorePath) -> H,
         H: Into<InputDerivationHash>,
     {
-        match self.try_into_validated_with_input_hashes(|path| {
+        self.try_into_validated_with_input_hashes(|path| {
             Ok::<_, std::convert::Infallible>(resolve(path).into())
-        }) {
-            Ok(derivation) => Ok(derivation),
-            Err(InputResolutionError::Derivation(error)) => Err(error),
-            Err(InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        })
+        .map_err(InputResolutionError::into_derivation_error)
     }
 
     /// Fallible form of [`Self::into_validated_with_input_hashes`].
@@ -671,20 +757,44 @@ impl Derivation {
         &self.input_sources
     }
 
-    /// Flatten outputs into the paths and fixed content addresses needed by a
-    /// build system. Floating, deferred, and impure outputs have no path.
-    pub fn resolved_outputs(&self) -> Result<BTreeMap<String, DerivationOutput>, Error> {
+    fn resolve_output<'a>(
+        &self,
+        name: &str,
+        output: &'a Output,
+    ) -> Result<ResolvedOutput<'a>, Error> {
+        let path = match output {
+            Output::InputAddressed { path } => Some(Cow::Borrowed(path)),
+            _ => output
+                .path_in(&self.store_dir, &self.name, name)?
+                .map(Cow::Owned),
+        };
+        Ok(ResolvedOutput {
+            path,
+            ca_hash: output.fixed_content_address(),
+        })
+    }
+
+    /// Look up one output. Returns `None` if the name is undeclared.
+    pub fn resolved_output(&self, name: &str) -> Result<Option<ResolvedOutput<'_>>, Error> {
+        self.outputs
+            .get(name)
+            .map(|output| self.resolve_output(name, output))
+            .transpose()
+    }
+
+    /// Resolve outputs lazily in name order, borrowing existing paths.
+    pub fn iter_resolved_outputs(
+        &self,
+    ) -> impl Iterator<Item = Result<(&str, ResolvedOutput<'_>), Error>> {
         self.outputs
             .iter()
-            .map(|(name, output)| {
-                Ok((
-                    name.clone(),
-                    DerivationOutput {
-                        path: output.path_in(&self.store_dir, &self.name, name)?,
-                        ca_hash: output.fixed_content_address().cloned(),
-                    },
-                ))
-            })
+            .map(|(name, output)| Ok((name.as_str(), self.resolve_output(name, output)?)))
+    }
+
+    /// Collect all resolved outputs into an owned map.
+    pub fn resolved_outputs(&self) -> Result<BTreeMap<String, DerivationOutput>, Error> {
+        self.iter_resolved_outputs()
+            .map(|item| item.map(|(name, output)| (name.to_owned(), output.into_owned())))
             .collect()
     }
 
@@ -697,13 +807,10 @@ impl Derivation {
         F: FnMut(&StorePath) -> H,
         H: Into<InputDerivationHash>,
     {
-        match self.try_hash_input_derivation_modulo(|path| {
+        self.try_hash_input_derivation_modulo(|path| {
             Ok::<_, std::convert::Infallible>(resolve(path).into())
-        }) {
-            Ok(hash) => Ok(hash),
-            Err(InputResolutionError::Derivation(error)) => Err(error),
-            Err(InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        })
+        .map_err(InputResolutionError::into_derivation_error)
     }
 
     /// Fallible form of [`Self::hash_input_derivation_modulo`].
@@ -715,14 +822,14 @@ impl Derivation {
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<InputDerivationHash>,
     {
-        match self.output_type()? {
-            OutputType::Fixed => {
+        match self.derivation_type()? {
+            DerivationType::Fixed => {
                 let output = self
                     .outputs
                     .get("out")
-                    .expect("output_type checked the fixed output name");
+                    .expect("derivation_type checked the fixed output name");
                 let Output::Fixed { ca } = output else {
-                    unreachable!("output_type checked fixed outputs")
+                    unreachable!("derivation_type checked fixed outputs")
                 };
                 let path = output
                     .path_in(&self.store_dir, &self.name, "out")?
@@ -733,8 +840,8 @@ impl Derivation {
                     &path,
                 )));
             }
-            OutputType::InputAddressed => {}
-            OutputType::Floating(_) | OutputType::Deferred | OutputType::Impure => {
+            DerivationType::InputAddressed => {}
+            DerivationType::Floating(_) | DerivationType::Deferred | DerivationType::Impure => {
                 return Ok(InputDerivationHash::Deferred);
             }
         }
@@ -762,13 +869,10 @@ impl Derivation {
         F: FnMut(&StorePath) -> H,
         H: Into<InputDerivationHash>,
     {
-        match self.try_hash_output_path_modulo(|path| {
+        self.try_hash_output_path_modulo(|path| {
             Ok::<_, std::convert::Infallible>(resolve(path).into())
-        }) {
-            Ok(hash) => Ok(hash),
-            Err(InputResolutionError::Derivation(error)) => Err(error),
-            Err(InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        })
+        .map_err(InputResolutionError::into_derivation_error)
     }
 
     /// Fallible form of [`Self::hash_output_path_modulo`].
@@ -780,9 +884,9 @@ impl Derivation {
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<InputDerivationHash>,
     {
-        match self.output_type()? {
-            OutputType::InputAddressed | OutputType::Deferred => {}
-            OutputType::Fixed | OutputType::Floating(_) | OutputType::Impure => {
+        match self.derivation_type()? {
+            DerivationType::InputAddressed | DerivationType::Deferred => {}
+            DerivationType::Fixed | DerivationType::Floating(_) | DerivationType::Impure => {
                 return Err(Error::InvalidDerivation(
                     "only input-addressed derivations have an output-path modulo hash".to_owned(),
                 )
@@ -801,7 +905,7 @@ impl Derivation {
     fn try_modulo_inputs<F, E, H>(
         &self,
         mut resolve: F,
-    ) -> Result<Option<write::HashModuloInputs>, InputResolutionError<E>>
+    ) -> Result<Option<write::HashModuloInputs<'_>>, InputResolutionError<E>>
     where
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<InputDerivationHash>,
@@ -824,18 +928,17 @@ impl Derivation {
                 .into();
             match input_hash {
                 InputDerivationHash::Regular(hash) => {
-                    actual_inputs.insert(hash, input.outputs.clone());
+                    actual_inputs.insert(hash, &input.outputs);
                 }
                 InputDerivationHash::FixedOutput(hash) => {
-                    for output in &input.outputs {
-                        if output != "out" {
-                            return Err(Error::InvalidDerivation(format!(
-                                "fixed-output input derivation {} cannot provide requested output {output:?}",
-                                path.to_absolute_path_in(&self.store_dir)
-                            ))
-                            .into());
-                        }
-                        actual_inputs.insert(hash, BTreeSet::from(["out".to_owned()]));
+                    if let Some(output) = input.outputs.iter().find(|name| *name != "out") {
+                        return Err(Error::InvalidDerivation(format!(
+                            "fixed-output input derivation {} cannot provide requested output {output:?}",
+                            path.to_absolute_path_in(&self.store_dir)
+                        )).into());
+                    }
+                    if !input.outputs.is_empty() {
+                        actual_inputs.insert(hash, &input.outputs);
                     }
                 }
                 InputDerivationHash::Deferred => return Ok(None),
@@ -846,19 +949,22 @@ impl Derivation {
 
     /// Calculate this derivation's own `.drv` store path.
     pub fn drv_path(&self) -> Result<StorePath, Error> {
-        let bytes = self.to_aterm_bytes();
-        Ok(self.store_dir.build_text_path(
+        let mut writer = HashWriter(Sha256::new());
+        self.write_aterm(&mut writer)
+            .expect("hash writer cannot fail");
+        Ok(self.store_dir.build_ca_path(
             &format!("{}.drv", self.name),
-            &bytes,
+            &CAHash::Text(writer.0.finalize().into()),
             self.input_derivations
                 .keys()
                 .chain(self.input_sources.iter()),
+            false,
         )?)
     }
 
     /// Determine whether this has the single fixed-output derivation shape.
     pub fn is_fixed_output(&self) -> Result<bool, Error> {
-        Ok(matches!(self.output_type()?, OutputType::Fixed))
+        Ok(matches!(self.derivation_type()?, DerivationType::Fixed))
     }
 
     /// Validate the semantic invariants expected by Nix/Snix consumers.
@@ -871,25 +977,8 @@ impl Derivation {
     /// [`Self::validate_with_input_hashes`], because their expected output
     /// paths depend on the modulo hashes of those inputs.
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_structure()?;
-        if self.needs_input_hashes_for_output_paths()? {
-            return Err(Error::InvalidDerivation(
-                "input-addressed output validation requires input derivation modulo hashes"
-                    .to_owned(),
-            ));
-        }
-
-        match self.try_validate_output_paths(
-            |_| -> Result<InputDerivationHash, std::convert::Infallible> {
-                unreachable!(
-                    "a derivation without input-dependent paths cannot request an input hash"
-                )
-            },
-        ) {
-            Ok(()) => Ok(()),
-            Err(InputResolutionError::Derivation(error)) => Err(error),
-            Err(InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        self.try_validate_with_input_hashes(missing_hash)
+            .map_err(InputResolutionError::missing_hash)
     }
 
     /// Validate output identities using infallibly resolved input hashes.
@@ -898,13 +987,10 @@ impl Derivation {
         F: FnMut(&StorePath) -> H,
         H: Into<InputDerivationHash>,
     {
-        match self.try_validate_with_input_hashes(|path| {
+        self.try_validate_with_input_hashes(|path| {
             Ok::<_, std::convert::Infallible>(resolve(path).into())
-        }) {
-            Ok(()) => Ok(()),
-            Err(InputResolutionError::Derivation(error)) => Err(error),
-            Err(InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        })
+        .map_err(InputResolutionError::into_derivation_error)
     }
 
     /// Fallible form of [`Self::validate_with_input_hashes`].
@@ -920,8 +1006,30 @@ impl Derivation {
         self.try_validate_output_paths(resolve)
     }
 
+    // Every parsed derivation must be serializable before semantic validation.
+    // Fixed paths are recomputed by the writer from out-of-band names.
+    fn finish_parse(self) -> Result<Self, Error> {
+        // Nix writes these fields without escaping quotes or backslashes.
+        check_unescaped_field("system", &self.system)?;
+        for input in self.input_derivations.values() {
+            input.check_unescaped_names()?;
+        }
+        for (name, output) in &self.outputs {
+            check_unescaped_field("output name", name)?;
+            if matches!(output, Output::Fixed { .. }) {
+                output.path_in(&self.store_dir, &self.name, name)?;
+            }
+        }
+        if self.environment.contains_key("__json") {
+            return Err(Error::InvalidDerivation(
+                "use structuredAttrs for __json".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     fn validate_structure(&self) -> Result<(), Error> {
-        self.output_type()?;
+        self.derivation_type()?;
 
         let drv_file_name = format!("{}.drv", self.name);
         if store_path::validate_name(&drv_file_name).is_err() {
@@ -933,8 +1041,16 @@ impl Derivation {
 
         for (output_name, output) in &self.outputs {
             validate_output_name(output_name)?;
-            if matches!(output, Output::Fixed { .. }) {
-                output.path_in(&self.store_dir, &self.name, output_name)?;
+            if let Output::Floating {
+                method,
+                hash_algorithm,
+            }
+            | Output::Impure {
+                method,
+                hash_algorithm,
+            } = output
+            {
+                method.validate_algorithm(*hash_algorithm)?;
             }
         }
 
@@ -948,6 +1064,7 @@ impl Derivation {
             validate_input_node(&self.store_dir, path, input)?;
         }
 
+        check_unescaped_field("system", &self.system)?;
         if self.system.is_empty() {
             return Err(Error::InvalidDerivation("system is empty".to_owned()));
         }
@@ -967,20 +1084,6 @@ impl Derivation {
         Ok(())
     }
 
-    fn needs_input_hashes_for_output_paths(&self) -> Result<bool, Error> {
-        Ok(match self.output_type()? {
-            OutputType::InputAddressed => !self.input_derivations.is_empty(),
-            OutputType::Deferred => {
-                !self.input_derivations.is_empty()
-                    && !self
-                        .input_derivations
-                        .values()
-                        .any(InputDerivation::is_dynamic)
-            }
-            OutputType::Fixed | OutputType::Floating(_) | OutputType::Impure => false,
-        })
-    }
-
     fn try_expected_output_paths<F, E, H>(
         &self,
         mut resolve: F,
@@ -989,12 +1092,12 @@ impl Derivation {
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<InputDerivationHash>,
     {
-        match self.output_type()? {
-            output_type @ (OutputType::InputAddressed | OutputType::Deferred) => {
+        match self.derivation_type()? {
+            output_type @ (DerivationType::InputAddressed | DerivationType::Deferred) => {
                 let hash = match self.try_hash_output_path_modulo(&mut resolve)? {
                     OutputPathHash::Ready(hash) => hash,
                     OutputPathHash::Deferred => {
-                        if matches!(output_type, OutputType::Deferred) {
+                        if matches!(output_type, DerivationType::Deferred) {
                             return Ok(BTreeMap::new());
                         }
                         return Err(Error::InvalidDerivation(
@@ -1015,7 +1118,7 @@ impl Derivation {
                     .collect::<Result<_, Error>>()
                     .map_err(Into::into)
             }
-            OutputType::Fixed => self
+            DerivationType::Fixed => self
                 .outputs
                 .iter()
                 .map(|(name, output)| {
@@ -1028,7 +1131,7 @@ impl Derivation {
                 })
                 .collect::<Result<_, Error>>()
                 .map_err(Into::into),
-            OutputType::Floating(_) | OutputType::Impure => Ok(BTreeMap::new()),
+            DerivationType::Floating(_) | DerivationType::Impure => Ok(BTreeMap::new()),
         }
     }
 
@@ -1037,39 +1140,34 @@ impl Derivation {
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<InputDerivationHash>,
     {
-        if matches!(self.output_type()?, OutputType::Deferred) {
+        if matches!(self.derivation_type()?, DerivationType::Deferred) {
             // Nix currently accepts deferred outputs that could be filled in,
             // for compatibility with derivations emitted by older versions.
             return Ok(());
         }
         for (name, expected) in self.try_expected_output_paths(resolve)? {
+            let Some(actual) = self.environment.get(&name) else {
+                return Err(Error::MissingOutputEnvironment(name).into());
+            };
             if let Output::InputAddressed { path } = &self.outputs[&name]
                 && path != &expected
             {
-                return Err(Error::InvalidDerivation(format!(
-                    "output {name:?} has path {}, expected {}",
-                    path.to_absolute_path_in(&self.store_dir),
-                    expected.to_absolute_path_in(&self.store_dir)
-                ))
+                return Err(Error::OutputPathMismatch {
+                    output: name,
+                    actual: path.to_absolute_path_in(&self.store_dir),
+                    expected: expected.to_absolute_path_in(&self.store_dir),
+                }
                 .into());
             }
 
             let expected = expected.to_absolute_path_in(&self.store_dir);
-            match self.environment.get(&name) {
-                None => {
-                    return Err(Error::InvalidDerivation(format!(
-                        "output {name:?} is missing its environment entry {expected:?}"
-                    ))
-                    .into());
+            if actual != expected.as_bytes() {
+                return Err(Error::OutputEnvironmentMismatch {
+                    output: name,
+                    actual: String::from_utf8_lossy(actual).into_owned(),
+                    expected,
                 }
-                Some(actual) if actual != expected.as_bytes() => {
-                    return Err(Error::InvalidDerivation(format!(
-                        "output {name:?} has environment value {:?}, expected {expected:?}",
-                        String::from_utf8_lossy(actual)
-                    ))
-                    .into());
-                }
-                Some(_) => {}
+                .into());
             }
         }
         Ok(())
@@ -1082,34 +1180,27 @@ impl Derivation {
     {
         self.validate_structure()?;
         if matches!(
-            self.output_type()?,
-            OutputType::InputAddressed | OutputType::Deferred
+            self.derivation_type()?,
+            DerivationType::InputAddressed | DerivationType::Deferred
         ) {
             // Nix constructs input-addressed derivations with an empty env
             // entry for every output before taking the masked modulo hash.
             // The entry itself is identity-bearing even though its value is
             // masked, so builders must add missing entries before hashing.
             for name in self.outputs.keys() {
-                self.environment.entry(name.clone()).or_default();
+                self.environment.entry(name.clone()).or_default().clear();
             }
         }
         for (name, path) in self.try_expected_output_paths(resolve)? {
-            match self
+            let value = path.to_absolute_path_in(&self.store_dir).into_bytes();
+            let output = self
                 .outputs
                 .get_mut(&name)
-                .expect("expected paths only contain declared outputs")
-            {
-                Output::InputAddressed { path: output_path } => *output_path = path.clone(),
-                output @ Output::Deferred => {
-                    *output = Output::InputAddressed { path: path.clone() };
-                }
-                Output::Fixed { .. } => {}
-                Output::Floating { .. } | Output::Impure { .. } => {
-                    unreachable!("these output types have no expected paths")
-                }
+                .expect("path for a declared output");
+            if matches!(output, Output::InputAddressed { .. } | Output::Deferred) {
+                *output = Output::InputAddressed { path };
             }
-            self.environment
-                .insert(name, path.to_absolute_path_in(&self.store_dir).into_bytes());
+            self.environment.insert(name, value);
         }
         Ok(())
     }
@@ -1199,6 +1290,16 @@ impl Derivation {
         &self,
         output_paths: &BTreeMap<String, StorePath>,
     ) -> Result<Option<StructuredAttrsFiles>, Error> {
+        self.structured_attrs_files_with_paths_and_graphs(output_paths, &BTreeMap::new())
+    }
+
+    /// Materialize structured attributes with both scratch paths and caller-supplied
+    /// `exportReferencesGraph` closures.
+    pub fn structured_attrs_files_with_paths_and_graphs(
+        &self,
+        output_paths: &BTreeMap<String, StorePath>,
+        reference_graphs: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<Option<StructuredAttrsFiles>, Error> {
         let Some(attrs) = self.structured_attrs.as_ref() else {
             return Ok(None);
         };
@@ -1211,26 +1312,33 @@ impl Derivation {
             attrs,
             &self.store_dir,
             output_paths,
-            &BTreeMap::new(),
+            reference_graphs,
         )?))
     }
 }
 
+/// Classification shared by all outputs of a derivation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OutputType {
+pub enum DerivationType {
+    /// Output paths have been determined from the inputs.
     InputAddressed,
+    /// One output with a known content address.
     Fixed,
+    /// Pure content-addressed outputs using a common hash algorithm.
     Floating(HashAlgorithm),
+    /// Input-addressed outputs whose paths are still unknown.
     Deferred,
+    /// Impure outputs with no precomputed path.
     Impure,
 }
 
 impl Derivation {
-    fn output_type(&self) -> Result<OutputType, Error> {
+    /// Classify the outputs, checking that the set is nonempty and consistent.
+    pub fn derivation_type(&self) -> Result<DerivationType, Error> {
         let mut found = None;
         for (name, output) in &self.outputs {
             let next = match output {
-                Output::InputAddressed { .. } => OutputType::InputAddressed,
+                Output::InputAddressed { .. } => DerivationType::InputAddressed,
                 Output::Fixed { .. } => {
                     if name != "out" || self.outputs.len() != 1 {
                         return Err(Error::InvalidFixedOutputs {
@@ -1238,24 +1346,21 @@ impl Derivation {
                             outputs: self.outputs.len(),
                         });
                     }
-                    OutputType::Fixed
+                    DerivationType::Fixed
                 }
-                Output::Floating { hash_algorithm, .. } => OutputType::Floating(*hash_algorithm),
-                Output::Deferred => OutputType::Deferred,
-                Output::Impure { .. } => OutputType::Impure,
+                Output::Floating { hash_algorithm, .. } => {
+                    DerivationType::Floating(*hash_algorithm)
+                }
+                Output::Deferred => DerivationType::Deferred,
+                Output::Impure { .. } => DerivationType::Impure,
             };
             if let Some(previous) = found
                 && previous != next
             {
-                let message = if matches!(
-                    (previous, next),
-                    (OutputType::Floating(_), OutputType::Floating(_))
-                ) {
-                    "all floating outputs must use the same hash algorithm"
-                } else {
-                    "cannot mix derivation output types"
-                };
-                return Err(Error::InvalidDerivation(message.to_owned()));
+                return Err(Error::MixedOutputTypes {
+                    first: previous,
+                    other: next,
+                });
             }
             found = Some(next);
         }
@@ -1263,8 +1368,30 @@ impl Derivation {
     }
 }
 
+fn check_unescaped_field(field: &str, value: &str) -> Result<(), Error> {
+    if memchr::memchr2(b'"', b'\\', value.as_bytes()).is_some() {
+        return Err(Error::InvalidDerivation(format!(
+            "{field} contains a quote or backslash"
+        )));
+    }
+    Ok(())
+}
+
+impl InputDerivation {
+    fn check_unescaped_names(&self) -> Result<(), Error> {
+        for name in &self.outputs {
+            check_unescaped_field("requested output name", name)?;
+        }
+        for (name, child) in &self.dynamic_outputs {
+            check_unescaped_field("dynamic output name", name)?;
+            child.check_unescaped_names()?;
+        }
+        Ok(())
+    }
+}
+
 fn validate_output_name(name: &str) -> Result<(), Error> {
-    if name == "drv" || store_path::validate_name(name).is_err() {
+    if store_path::validate_output_name(name).is_err() {
         return Err(Error::InvalidDerivation(format!(
             "invalid output name {name:?}"
         )));
@@ -1277,6 +1404,9 @@ fn validate_input_node(
     path: &StorePath,
     input: &InputDerivation,
 ) -> Result<(), Error> {
+    if !input.is_dynamic() {
+        return validate_input_requests(store_dir, path, input);
+    }
     for node in input.walk() {
         if node.depth() > MAX_DYNAMIC_INPUT_DEPTH {
             return Err(Error::InvalidDerivation(format!(
@@ -1284,56 +1414,45 @@ fn validate_input_node(
                 path.to_absolute_path_in(store_dir)
             )));
         }
-        let input = node.input();
-        if input.outputs.is_empty() && input.dynamic_outputs.is_empty() {
-            return Err(Error::InvalidDerivation(format!(
-                "input derivation {} requests no outputs",
+        validate_input_requests(store_dir, path, node.input())?;
+    }
+    Ok(())
+}
+
+fn validate_input_requests(
+    store_dir: &StoreDir,
+    path: &StorePath,
+    input: &InputDerivation,
+) -> Result<(), Error> {
+    if input.outputs.is_empty() && input.dynamic_outputs.is_empty() {
+        return Err(Error::InvalidDerivation(format!(
+            "input derivation {} requests no outputs",
+            path.to_absolute_path_in(store_dir)
+        )));
+    }
+    for name in &input.outputs {
+        validate_output_name(name).map_err(|_| {
+            Error::InvalidDerivation(format!(
+                "input derivation {} has invalid requested output {name:?}",
                 path.to_absolute_path_in(store_dir)
-            )));
-        }
-        for name in &input.outputs {
-            validate_output_name(name).map_err(|_| {
-                Error::InvalidDerivation(format!(
-                    "input derivation {} has invalid requested output {name:?}",
-                    path.to_absolute_path_in(store_dir)
-                ))
-            })?;
-        }
-        for name in input.dynamic_outputs.keys() {
-            validate_output_name(name).map_err(|_| {
-                Error::InvalidDerivation(format!(
-                    "input derivation {} has invalid dynamic output {name:?}",
-                    path.to_absolute_path_in(store_dir)
-                ))
-            })?;
-        }
+            ))
+        })?;
+    }
+    for name in input.dynamic_outputs.keys() {
+        validate_output_name(name).map_err(|_| {
+            Error::InvalidDerivation(format!(
+                "input derivation {} has invalid dynamic output {name:?}",
+                path.to_absolute_path_in(store_dir)
+            ))
+        })?;
     }
     Ok(())
 }
 
 fn fixed_output_hash(store_dir: &StoreDir, ca: &CAHash, path: &StorePath) -> DerivationModuloHash {
-    let (method_prefix, hash): (&str, NixHash) = match ca {
-        CAHash::Flat(hash) => ("", hash.clone()),
-        CAHash::Nar(hash) => ("r:", hash.clone()),
-        CAHash::Text(digest) => ("text:", NixHash::Sha256(*digest)),
-        CAHash::Git(hash) => ("git:", hash.clone()),
-    };
-    let mut digest = Sha256::new();
-    digest.update(b"fixed:out:");
-    digest.update(method_prefix.as_bytes());
-    digest.update(hash.algorithm().as_str().as_bytes());
-    digest.update(b":");
-    update_hex(&mut digest, hash.digest_as_bytes());
-    digest.update(b":");
-    digest.update(path.to_absolute_path_in(store_dir).as_bytes());
+    let mut digest = ca.fixed_output_prefix();
+    store_dir.hash_path(&mut digest, path);
     DerivationModuloHash::new(digest.finalize().into())
-}
-
-fn update_hex(digest: &mut Sha256, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for byte in bytes {
-        digest.update([HEX[(byte >> 4) as usize], HEX[(byte & 0xf) as usize]]);
-    }
 }
 
 struct HashWriter(Sha256);

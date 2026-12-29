@@ -2,19 +2,70 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-29
+
+### Breaking changes
+
+- Replace the optional `antithesis` feature and `antithesis-driver` binary
+  with Proptest integration tests. Run `cargo test --test properties` to
+  exercise generated recipes, mutated fixtures and arbitrary bytes locally.
+- `DerivationBuilder::outputs` and `outputs_mut` now expose `OutputSpec`.
+  Use `OutputSpec::InputAddressed` for outputs whose paths depend on the
+  recipe. The builder still accepts an `Output` through `.output()`.
+- `DrvOutput::new`, `SingleDerivedPath::<String>::parse` and `parse_legacy`
+  now return `Result`. A `DrvOutput` requires a derivation store path.
+  Parsers check output names and limit dynamic chains to 256 generated
+  derivations followed by a final selection.
+- `SingleDerivedPath::Built` takes an `OutputName`. `DerivedPath::Built`
+  takes `OutputSelection::All` or `OutputSelection::named(names)?`.
+  Named selections are nonempty, deduplicated and sorted, so equality
+  and hashing now agree with canonical rendering.
+- `resolve_dynamic_inputs` checks that all requested outputs are supplied
+  and that the source set matches them. Missing, conflicting or undeclared
+  resolutions return errors.
 
 ### Added
 
+- Add `derivation_type`, `resolved_output` and `iter_resolved_outputs` to
+  inspect a derivation without constructing an owned output map.
+- Add `ValidatedDerivation::try_resolve_dynamic_inputs` to resolve output
+  chains through a fallible callback and derive the source set automatically.
+- Report missing input hashes, missing dynamic outputs, mixed output types,
+  incorrect output paths and missing or incorrect environment bindings with
+  specific error variants.
+- Implement `std::io::Write` for `NixHasher` and expose the digest algorithm
+  and borrowed bytes on `CAHash`.
 - Add `Derivation::structured_attrs_files_with_reference_graphs`, which
   writes `.attrs.json` and `.attrs.sh` for structured attributes that use
   `exportReferencesGraph`, given each graph's closure from the caller.
+  Use `structured_attrs_files_with_paths_and_graphs` to also supply scratch
+  output paths.
 
 ### Changed
 
 - Ignore an `exportReferencesGraph` structured attribute that is not an
   object when generating the structured files, as Nix does, instead of
   returning an error.
+- Stream ATerms and store-path fingerprints into hashers, borrow store-path
+  bytes and requested output sets, and replace placeholders in one pass
+  per field. Extend the corpus benchmark to cover these operations and JSON.
+- Validate structured attributes without building the value tree. Preserve
+  the original JSON bytes in both formats and share lazy caches across clones.
+
+### Fixed
+
+- Reject fixed outputs whose paths cannot be serialized, reserved `__json`
+  output bindings, invalid content-address algorithms during validation,
+  and fields that cannot round-trip through Nix's unescaped ATerm syntax.
+- Treat Serde's private marker strings as ordinary structured attribute keys.
+  Preserve floating-point values across parsing and canonicalization, including
+  when another dependency enables `serde_json/arbitrary_precision`.
+- Recalculate output paths and generated environment entries after edits.
+  Skip unnecessary input hash lookups when validating deferred outputs.
+- Preserve separators in custom store directories when parsing derived paths.
+  Escape replacement paths correctly in structured JSON and preserve binary
+  environment values during input resolution.
+- Reject conflicting paths for a shared output placeholder.
 
 ## [0.6.1] - 2026-09-04
 
@@ -121,6 +172,7 @@ All notable changes to this project are documented in this file.
 
 - Initial release.
 
+[0.7.0]: https://github.com/cachix/nix-derivation/releases/tag/0.7.0
 [0.6.1]: https://github.com/cachix/nix-derivation/releases/tag/0.6.1
 [0.6.0]: https://github.com/cachix/nix-derivation/releases/tag/0.6.0
 [0.5.0]: https://github.com/cachix/nix-derivation/releases/tag/0.5.0

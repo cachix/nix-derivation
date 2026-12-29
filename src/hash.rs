@@ -89,6 +89,19 @@ impl ContentAddressMethod {
         }
     }
 
+    /// Check the hash algorithms allowed by this content-addressing method.
+    pub fn validate_algorithm(self, algorithm: HashAlgorithm) -> Result<(), Error> {
+        match self {
+            Self::Text if algorithm != HashAlgorithm::Sha256 => {
+                Err(Error::InvalidTextHashAlgorithm(algorithm))
+            }
+            Self::Git if !matches!(algorithm, HashAlgorithm::Sha1 | HashAlgorithm::Sha256) => {
+                Err(Error::InvalidGitHashAlgorithm(algorithm))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn parse_prefix(value: &[u8]) -> (Self, &[u8]) {
         if let Some(rest) = value.strip_prefix(b"r:") {
             (Self::Nar, rest)
@@ -252,7 +265,7 @@ impl NixHash {
         format!(
             "{}:{}",
             self.algorithm(),
-            encode_hex(self.digest_as_bytes())
+            digest_hex(self.digest_as_bytes(), &mut [0; 128])
         )
     }
 
@@ -362,7 +375,9 @@ impl NixHasher {
     #[must_use]
     pub fn finalize(self) -> NixHash {
         match self.inner {
-            HasherInner::Blake3(hasher) => NixHash::Blake3(*hasher.finalize().as_bytes()),
+            HasherInner::Blake3(hasher) => {
+                NixHash::Blake3(*blake3::Hasher::finalize(&hasher).as_bytes())
+            }
             HasherInner::Md5(hasher) => NixHash::Md5(hasher.finalize().into()),
             HasherInner::Sha1(hasher) => NixHash::Sha1(hasher.finalize().into()),
             HasherInner::Sha256(hasher) => NixHash::Sha256(hasher.finalize().into()),
@@ -371,9 +386,23 @@ impl NixHasher {
     }
 }
 
+impl std::io::Write for NixHasher {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Hash one byte slice with any digest algorithm understood by Nix.
 #[must_use]
 pub fn hash_bytes(algorithm: HashAlgorithm, bytes: &[u8]) -> NixHash {
+    if algorithm == HashAlgorithm::Blake3 {
+        return NixHash::Blake3(*blake3::hash(bytes).as_bytes());
+    }
     let mut hasher = NixHasher::new(algorithm);
     hasher.update(bytes);
     hasher.finalize()
@@ -396,14 +425,16 @@ fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+// The longest supported digest is SHA-512. Use one stack buffer for both
+// ATerm fields and the hex portions of Nix fingerprints.
+pub(crate) fn digest_hex<'a>(bytes: &[u8], buffer: &'a mut [u8; 128]) -> &'a str {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0xf) as usize] as char);
+    let out = &mut buffer[..bytes.len() * 2];
+    for (&byte, pair) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        pair[0] = HEX[(byte >> 4) as usize];
+        pair[1] = HEX[(byte & 0xf) as usize];
     }
-    encoded
+    std::str::from_utf8(out).expect("hexadecimal digits are ASCII")
 }
 
 fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
@@ -447,6 +478,35 @@ impl CAHash {
             Self::Flat(hash) | Self::Nar(hash) | Self::Git(hash) => hash.clone(),
             Self::Text(digest) => NixHash::Sha256(*digest),
         }
+    }
+
+    /// Return the digest algorithm without copying the hash.
+    #[must_use]
+    pub const fn algorithm(&self) -> HashAlgorithm {
+        match self {
+            Self::Flat(hash) | Self::Nar(hash) | Self::Git(hash) => hash.algorithm(),
+            Self::Text(_) => HashAlgorithm::Sha256,
+        }
+    }
+
+    /// Borrow the unencoded digest bytes.
+    #[must_use]
+    pub fn digest_as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Flat(hash) | Self::Nar(hash) | Self::Git(hash) => hash.digest_as_bytes(),
+            Self::Text(digest) => digest,
+        }
+    }
+
+    // The store path and fixed-output modulo hash share this prefix.
+    pub(crate) fn fixed_output_prefix(&self) -> Sha256 {
+        Sha256::new()
+            .chain_update(b"fixed:out:")
+            .chain_update(self.method().prefix())
+            .chain_update(self.algorithm().as_str())
+            .chain_update(b":")
+            .chain_update(digest_hex(self.digest_as_bytes(), &mut [0; 128]))
+            .chain_update(b":")
     }
 
     /// Return the ingestion method used by this content address.
@@ -627,7 +687,10 @@ mod tests {
             incremental.update(b"a");
             incremental.update(b"bc");
             let incremental = incremental.finalize();
-            assert_eq!(encode_hex(incremental.digest_as_bytes()), expected);
+            assert_eq!(
+                digest_hex(incremental.digest_as_bytes(), &mut [0; 128]),
+                expected
+            );
             assert_eq!(hash_bytes(algorithm, b"abc"), incremental);
         }
     }

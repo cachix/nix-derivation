@@ -3,12 +3,10 @@ use std::io::{self, Write};
 
 use memchr::{memchr2, memchr3_iter};
 
-use crate::{
-    CAHash, ContentAddressMethod, Derivation, HashAlgorithm, NixHash, Output, StorePath, nixbase32,
-};
+use crate::{ContentAddressMethod, Derivation, HashAlgorithm, Output, StorePath, nixbase32};
 use crate::{DerivationModuloHash, InputDerivation};
 
-pub(super) type HashModuloInputs = BTreeMap<DerivationModuloHash, BTreeSet<String>>;
+pub(super) type HashModuloInputs<'a> = BTreeMap<DerivationModuloHash, &'a BTreeSet<String>>;
 
 trait AtermForm {
     fn uses_dynamic_wrapper(&self, derivation: &Derivation) -> bool;
@@ -33,8 +31,8 @@ trait AtermForm {
 }
 
 struct FullAterm;
-struct InputModuloAterm<'a>(&'a HashModuloInputs);
-struct OutputModuloAterm<'a>(&'a HashModuloInputs);
+struct InputModuloAterm<'a>(&'a HashModuloInputs<'a>);
+struct OutputModuloAterm<'a>(&'a HashModuloInputs<'a>);
 
 pub(super) fn serialize(
     derivation: &Derivation,
@@ -272,10 +270,9 @@ impl AtermForm for FullAterm {
                     .expect("fixed outputs have paths");
                 write_store_path(writer, &derivation.store_dir, &path)?;
                 writer.write_all(b",")?;
-                let (method, hash) = fixed_parts(ca);
-                write_unquoted(writer, method.as_bytes())?;
+                write_method_algorithm(writer, ca.method(), ca.algorithm())?;
                 writer.write_all(b",")?;
-                write_unquoted_hex(writer, hash.digest_as_bytes())
+                write_unquoted_hex(writer, ca.digest_as_bytes())
             }
             Output::Floating {
                 method,
@@ -483,12 +480,10 @@ fn write_unquoted(writer: &mut (impl Write + ?Sized), value: &[u8]) -> io::Resul
 }
 
 fn write_unquoted_hex(writer: &mut (impl Write + ?Sized), value: &[u8]) -> io::Result<()> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    writer.write_all(b"\"")?;
-    for byte in value {
-        writer.write_all(&[HEX[(byte >> 4) as usize], HEX[(byte & 0xf) as usize]])?;
-    }
-    writer.write_all(b"\"")
+    write_unquoted(
+        writer,
+        crate::hash::digest_hex(value, &mut [0; 128]).as_bytes(),
+    )
 }
 
 fn write_method_algorithm(
@@ -500,13 +495,4 @@ fn write_method_algorithm(
     writer.write_all(method.prefix().as_bytes())?;
     writer.write_all(algorithm.as_str().as_bytes())?;
     writer.write_all(b"\"")
-}
-
-fn fixed_parts(ca: &CAHash) -> (String, NixHash) {
-    match ca {
-        CAHash::Flat(hash) => (hash.algorithm().to_string(), hash.clone()),
-        CAHash::Nar(hash) => (format!("r:{}", hash.algorithm()), hash.clone()),
-        CAHash::Text(digest) => ("text:sha256".to_owned(), NixHash::Sha256(*digest)),
-        CAHash::Git(hash) => (format!("git:{}", hash.algorithm()), hash.clone()),
-    }
 }

@@ -1,34 +1,28 @@
 [package]
 name = "nix-derivation"
 description = "Pure Rust Nix derivation parsing, serialization, and hashing"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/cachix/nix-derivation"
 readme = "README.md"
 keywords = ["nix", "derivation", "aterm"]
 categories = ["parser-implementations", "data-structures"]
-
-[features]
-antithesis = ["dep:antithesis-instrumentation", "dep:antithesis_sdk"]
+exclude = ["/experiments/"]
 
 [dependencies]
-antithesis-instrumentation = { version = "0.1", optional = true }
-antithesis_sdk = { version = "0.2.9", optional = true }
 base64 = "0.22"
 blake3 = "1"
 memchr = "2"
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value", "unbounded_depth"] }
+serde_json = { version = "1", features = ["raw_value", "unbounded_depth", "float_roundtrip"] }
 sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 
-[[bin]]
-name = "antithesis-driver"
-path = "src/bin/antithesis_driver.rs"
-required-features = ["antithesis"]
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "parse"
