@@ -1,0 +1,9 @@
+[package]
+name = "compare-derivations"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nix-derivation = { path = "../.." }
+rustix = { version = "1", features = ["time"] }
