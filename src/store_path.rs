@@ -339,6 +339,8 @@ impl StorePath {
         })
     }
 
+    // Validation only needs the error checks, not the decoded digest.
+    #[inline]
     fn parse_basename(basename: &[u8]) -> Result<([u8; DIGEST_LEN], &str), Error> {
         if basename.len() <= DIGEST_CHARS || basename[DIGEST_CHARS] != b'-' {
             return Err(Error::MissingSeparator);

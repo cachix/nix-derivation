@@ -134,7 +134,8 @@ impl<'a> Parser<'a> {
         Ok(self.bytes_cow()?.into_owned())
     }
 
-    #[inline]
+    // Keep the unescaped case in the caller so it can elide the temporary Cow.
+    #[inline(always)]
     fn bytes_cow(&mut self) -> Result<Cow<'a, [u8]>, Error> {
         self.expect(b"\"")?;
         let bytes = &self.bytes[self.pos..];
@@ -228,11 +229,16 @@ impl<'a> Parser<'a> {
         &mut self,
         mut entry: impl FnMut(&mut Self) -> Result<(K, V), Error>,
     ) -> Result<BTreeMap<K, V>, Error> {
-        let entries = self.list(|p| {
+        if self.consume(b"[]") {
+            return Ok(BTreeMap::new());
+        }
+        // Most environment maps have several entries. Keep bulk construction
+        // for large sorted maps, where inserting each key separately is costly.
+        let mut entries = Vec::with_capacity(8);
+        self.for_each_in_list(|p| {
             p.expect(b"(")?;
-            let entry = entry(p)?;
-            p.expect(b")")?;
-            Ok(entry)
+            entries.push(entry(p)?);
+            p.expect(b")")
         })?;
         // Nix uses insert-or-assign for input derivations and environment
         // entries. Canonical ATerms never contain duplicates, but matching the

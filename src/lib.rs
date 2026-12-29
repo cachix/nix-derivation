@@ -1022,11 +1022,6 @@ impl Derivation {
                 store_path::output_path_name_cow(&self.name, name)?;
             }
         }
-        if self.environment.contains_key("__json") {
-            return Err(Error::InvalidDerivation(
-                "use structuredAttrs for __json".into(),
-            ));
-        }
         Ok(self)
     }
 

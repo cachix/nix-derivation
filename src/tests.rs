@@ -702,6 +702,18 @@ fn parser_matches_nix_duplicate_insertion_semantics() {
 }
 
 #[test]
+fn only_the_last_structured_attributes_binding_is_parsed() {
+    let bytes = aterm(
+        r#"("out","","","")"#,
+        r#"("__json","invalid"),("x","y"),("__json","{}")"#,
+    );
+    let derivation = Derivation::from_aterm_bytes(&bytes, "example").unwrap();
+    assert_eq!(derivation.structured_attrs().unwrap().raw_json(), b"{}");
+    assert!(!derivation.environment().contains_key("__json"));
+    assert_eq!(derivation.environment()["x"], b"y");
+}
+
+#[test]
 fn structured_attrs_are_canonicalized_like_nix_json_dump() {
     let json = r#" { "z" : 1, "a" : { "y" : true, "b" : null } } "#;
     let bytes = aterm(
