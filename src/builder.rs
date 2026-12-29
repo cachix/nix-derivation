@@ -2,29 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 use crate::{
-    CAHash, ContentAddressMethod, Derivation, DerivationOutput, Error, InputDerivation, Output,
-    StoreDir, StorePath, StructuredAttrs, store_path,
+    CAHash, ContentAddressMethod, Derivation, DerivationOutput, DerivationType, Error,
+    HashAlgorithm, InputDerivation, Output, ResolvedOutput, StoreDir, StorePath, StructuredAttrs,
 };
-
-/// One realised output in a dynamic derivation input chain.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DynamicOutputReplacement {
-    /// Input derivation where the dynamic output chain begins.
-    pub base_derivation: StorePath,
-    /// Output names followed from the base derivation to the realised output.
-    pub output_chain: Vec<String>,
-    /// Concrete store path produced by the final output in the chain.
-    pub realised_path: StorePath,
-}
-
-/// Store-independent facts needed to resolve all dynamic derivation inputs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DynamicInputResolution {
-    /// Placeholder-to-path replacements for realised outputs in dynamic chains.
-    pub replacements: Vec<DynamicOutputReplacement>,
-    /// Realised leaf outputs that become direct source inputs.
-    pub input_sources: BTreeSet<StorePath>,
-}
 
 /// One ordinary `exportReferencesGraph` declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -35,21 +15,86 @@ pub struct ExportReferencesGraph {
     pub root: StorePath,
 }
 
+/// An output declaration before input-dependent paths are calculated.
+///
+/// Converting a parsed [`Output`] discards any previously computed path.
+/// The builder decides whether an input-addressed output must stay deferred.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OutputSpec {
+    /// Calculate a path from the completed recipe and its input identities.
+    InputAddressed,
+    /// Use the specified content address.
+    Fixed(CAHash),
+    /// Determine the content address after a pure build.
+    Floating {
+        /// How the builder output is ingested.
+        method: ContentAddressMethod,
+        /// Digest algorithm for the ingested bytes.
+        hash_algorithm: HashAlgorithm,
+    },
+    /// Accept an impure result.
+    Impure {
+        /// How the builder output is ingested.
+        method: ContentAddressMethod,
+        /// Digest algorithm for the ingested bytes.
+        hash_algorithm: HashAlgorithm,
+    },
+}
+
+impl From<Output> for OutputSpec {
+    fn from(output: Output) -> Self {
+        match output {
+            Output::InputAddressed { .. } | Output::Deferred => Self::InputAddressed,
+            Output::Fixed { ca } => Self::Fixed(ca),
+            Output::Floating {
+                method,
+                hash_algorithm,
+            } => Self::Floating {
+                method,
+                hash_algorithm,
+            },
+            Output::Impure {
+                method,
+                hash_algorithm,
+            } => Self::Impure {
+                method,
+                hash_algorithm,
+            },
+        }
+    }
+}
+
+impl OutputSpec {
+    fn into_unresolved(self) -> Output {
+        match self {
+            Self::InputAddressed => Output::Deferred,
+            Self::Fixed(ca) => Output::Fixed { ca },
+            Self::Floating {
+                method,
+                hash_algorithm,
+            } => Output::Floating {
+                method,
+                hash_algorithm,
+            },
+            Self::Impure {
+                method,
+                hash_algorithm,
+            } => Output::Impure {
+                method,
+                hash_algorithm,
+            },
+        }
+    }
+}
+
 /// Construct or edit a derivation, validating all invariants at the end.
 #[derive(Debug, Clone)]
 #[must_use = "a derivation builder has no effect until it is built"]
 pub struct DerivationBuilder {
-    store_dir: StoreDir,
-    name: String,
-    outputs: BTreeMap<String, Output>,
-    input_derivations: BTreeMap<StorePath, InputDerivation>,
-    input_sources: BTreeSet<StorePath>,
-    system: String,
-    builder: String,
-    arguments: Vec<String>,
-    environment: BTreeMap<String, Vec<u8>>,
-    structured_attrs: Option<StructuredAttrs>,
-    aterm_size_hint: usize,
+    inner: Derivation,
+    outputs: BTreeMap<String, OutputSpec>,
+    // Original generated paths, or an empty binding for a deferred output.
+    original_bindings: Vec<(String, Option<StorePath>)>,
 }
 
 impl DerivationBuilder {
@@ -70,40 +115,61 @@ impl DerivationBuilder {
         builder: impl Into<String>,
     ) -> Self {
         Self {
-            store_dir,
-            name: name.into(),
+            inner: Derivation {
+                store_dir,
+                name: name.into(),
+                outputs: BTreeMap::new(),
+                input_derivations: BTreeMap::new(),
+                input_sources: BTreeSet::new(),
+                system: system.into(),
+                builder: builder.into(),
+                arguments: Vec::new(),
+                environment: BTreeMap::new(),
+                structured_attrs: None,
+                aterm_size_hint: 256,
+            },
             outputs: BTreeMap::new(),
-            input_derivations: BTreeMap::new(),
-            input_sources: BTreeSet::new(),
-            system: system.into(),
-            builder: builder.into(),
-            arguments: Vec::new(),
-            environment: BTreeMap::new(),
-            structured_attrs: None,
-            aterm_size_hint: 256,
+            original_bindings: Vec::new(),
         }
     }
 
-    /// Consume a parsed derivation for zero-copy editing.
-    pub fn from_derivation(derivation: Derivation) -> Self {
+    /// Take ownership of a recipe for editing. Paths are recalculated at build time.
+    pub fn from_derivation(mut derivation: Derivation) -> Self {
+        // Capture fixed paths before the caller can change the recipe name.
+        // Move existing paths out of the recipe rather than cloning them.
+        let mut original_bindings = Vec::new();
+        let mut outputs = BTreeMap::new();
+        for (name, output) in std::mem::take(&mut derivation.outputs) {
+            let spec = match output {
+                Output::InputAddressed { path } => {
+                    original_bindings.push((name.clone(), Some(path)));
+                    OutputSpec::InputAddressed
+                }
+                Output::Deferred => {
+                    original_bindings.push((name.clone(), None));
+                    OutputSpec::InputAddressed
+                }
+                other => {
+                    if let Ok(Some(path)) =
+                        other.path_in(&derivation.store_dir, &derivation.name, &name)
+                    {
+                        original_bindings.push((name.clone(), Some(path)));
+                    }
+                    OutputSpec::from(other)
+                }
+            };
+            outputs.insert(name, spec);
+        }
         Self {
-            store_dir: derivation.store_dir,
-            name: derivation.name,
-            outputs: derivation.outputs,
-            input_derivations: derivation.input_derivations,
-            input_sources: derivation.input_sources,
-            system: derivation.system,
-            builder: derivation.builder,
-            arguments: derivation.arguments,
-            environment: derivation.environment,
-            structured_attrs: derivation.structured_attrs,
-            aterm_size_hint: derivation.aterm_size_hint,
+            inner: derivation,
+            outputs,
+            original_bindings,
         }
     }
 
     /// Declare or replace an output.
-    pub fn output(mut self, name: impl Into<String>, output: Output) -> Self {
-        self.outputs.insert(name.into(), output);
+    pub fn output(mut self, name: impl Into<String>, output: impl Into<OutputSpec>) -> Self {
+        self.outputs.insert(name.into(), output.into());
         self
     }
 
@@ -112,164 +178,149 @@ impl DerivationBuilder {
     /// When dynamic or content-addressed inputs prevent immediate resolution,
     /// the resulting validated derivation retains a deferred output instead.
     pub fn input_addressed_output(self, name: impl Into<String>) -> Self {
-        self.output(name, Output::Deferred)
+        self.output(name, OutputSpec::InputAddressed)
     }
 
     /// Declare or replace an input derivation and its requested outputs.
     pub fn input_derivation(mut self, path: StorePath, input: InputDerivation) -> Self {
-        self.input_derivations.insert(path, input);
+        self.inner.input_derivations.insert(path, input);
         self
     }
 
     /// Add a directly referenced input source.
     pub fn input_source(mut self, path: StorePath) -> Self {
-        self.input_sources.insert(path);
+        self.inner.input_sources.insert(path);
         self
     }
 
     /// Append one builder argument.
     pub fn argument(mut self, argument: impl Into<String>) -> Self {
-        self.arguments.push(argument.into());
+        self.inner.arguments.push(argument.into());
         self
     }
 
     /// Declare or replace an ordinary environment entry.
     pub fn environment(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
-        self.environment.insert(key.into(), value.into());
+        self.inner.environment.insert(key.into(), value.into());
         self
     }
 
     /// Enable structured attributes with a validated JSON object.
     pub fn structured_attrs(mut self, attrs: StructuredAttrs) -> Self {
-        self.structured_attrs = Some(attrs);
+        self.inner.structured_attrs = Some(attrs);
         self
     }
 
     /// Return the derivation name without its `.drv` suffix.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        &self.inner.name
     }
 
     /// Return the logical store directory used for path identities.
     #[must_use]
     pub fn store_dir(&self) -> &StoreDir {
-        &self.store_dir
+        &self.inner.store_dir
     }
 
     /// Return the output declarations accumulated so far.
     #[must_use]
-    pub fn outputs(&self) -> &BTreeMap<String, Output> {
+    pub fn outputs(&self) -> &BTreeMap<String, OutputSpec> {
         &self.outputs
     }
 
     /// Return the input derivations accumulated so far.
     #[must_use]
     pub fn input_derivations(&self) -> &BTreeMap<StorePath, InputDerivation> {
-        &self.input_derivations
+        &self.inner.input_derivations
     }
 
     /// Return the direct input sources accumulated so far.
     #[must_use]
     pub fn input_sources(&self) -> &BTreeSet<StorePath> {
-        &self.input_sources
+        &self.inner.input_sources
     }
 
     /// Return the platform identifier used to execute the builder.
     #[must_use]
     pub fn system(&self) -> &str {
-        &self.system
+        &self.inner.system
     }
 
     /// Return the executable or builtin builder identifier.
     #[must_use]
     pub fn builder(&self) -> &str {
-        &self.builder
+        &self.inner.builder
     }
 
     /// Return the ordered builder arguments accumulated so far.
     #[must_use]
     pub fn arguments(&self) -> &[String] {
-        &self.arguments
+        &self.inner.arguments
     }
 
     /// Return ordinary environment entries accumulated so far.
     #[must_use]
     pub fn environment_entries(&self) -> &BTreeMap<String, Vec<u8>> {
-        &self.environment
+        &self.inner.environment
     }
 
     /// Return the structured attributes accumulated so far.
     #[must_use]
     pub fn structured_attrs_ref(&self) -> Option<&StructuredAttrs> {
-        self.structured_attrs.as_ref()
+        self.inner.structured_attrs.as_ref()
     }
 
     /// Mutably access the derivation name.
     pub fn name_mut(&mut self) -> &mut String {
-        &mut self.name
+        &mut self.inner.name
     }
 
     /// Mutably access all output declarations.
-    pub fn outputs_mut(&mut self) -> &mut BTreeMap<String, Output> {
+    pub fn outputs_mut(&mut self) -> &mut BTreeMap<String, OutputSpec> {
         &mut self.outputs
     }
 
     /// Mutably access all input derivations.
     pub fn input_derivations_mut(&mut self) -> &mut BTreeMap<StorePath, InputDerivation> {
-        &mut self.input_derivations
+        &mut self.inner.input_derivations
     }
 
     /// Mutably access all direct input sources.
     pub fn input_sources_mut(&mut self) -> &mut BTreeSet<StorePath> {
-        &mut self.input_sources
+        &mut self.inner.input_sources
     }
 
     /// Mutably access the platform identifier.
     pub fn system_mut(&mut self) -> &mut String {
-        &mut self.system
+        &mut self.inner.system
     }
 
     /// Mutably access the executable or builtin builder identifier.
     pub fn builder_mut(&mut self) -> &mut String {
-        &mut self.builder
+        &mut self.inner.builder
     }
 
     /// Mutably access the ordered builder arguments.
     pub fn arguments_mut(&mut self) -> &mut Vec<String> {
-        &mut self.arguments
+        &mut self.inner.arguments
     }
 
     /// Mutably access all ordinary environment entries.
     pub fn environment_mut(&mut self) -> &mut BTreeMap<String, Vec<u8>> {
-        &mut self.environment
+        &mut self.inner.environment
     }
 
     /// Mutably access the optional structured attributes.
     pub fn structured_attrs_mut(&mut self) -> &mut Option<StructuredAttrs> {
-        &mut self.structured_attrs
+        &mut self.inner.structured_attrs
     }
 
-    /// Validate and finish construction.
+    /// Validate and finish construction. Returns [`Error::MissingInputHash`]
+    /// if calculating output paths needs a store lookup.
     pub fn build(self) -> Result<ValidatedDerivation, Error> {
-        let mut derivation = self.into_derivation();
-        if derivation.needs_input_hashes_for_output_paths()? {
-            return Err(Error::InvalidDerivation(
-                "resolving derivation output paths with inputs requires input derivation modulo hashes"
-                    .to_owned(),
-            ));
-        }
-        match derivation.try_fill_output_paths(
-            |_| -> Result<crate::InputDerivationHash, std::convert::Infallible> {
-                unreachable!(
-                    "a derivation without input-dependent paths cannot request an input hash"
-                )
-            },
-        ) {
-            Ok(()) => Ok(ValidatedDerivation(derivation)),
-            Err(crate::InputResolutionError::Derivation(error)) => Err(error),
-            Err(crate::InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        self.try_build_with_input_hashes(crate::missing_hash)
+            .map_err(crate::InputResolutionError::missing_hash)
     }
 
     /// Validate and finish construction using input derivation modulo hashes.
@@ -278,13 +329,10 @@ impl DerivationBuilder {
         F: FnMut(&StorePath) -> H,
         H: Into<crate::InputDerivationHash>,
     {
-        match self.try_build_with_input_hashes(|path| {
+        self.try_build_with_input_hashes(|path| {
             Ok::<_, std::convert::Infallible>(resolve(path).into())
-        }) {
-            Ok(derivation) => Ok(derivation),
-            Err(crate::InputResolutionError::Derivation(error)) => Err(error),
-            Err(crate::InputResolutionError::Resolve { error, .. }) => match error {},
-        }
+        })
+        .map_err(crate::InputResolutionError::into_derivation_error)
     }
 
     /// Fallible form of [`Self::build_with_input_hashes`].
@@ -302,19 +350,33 @@ impl DerivationBuilder {
     }
 
     fn into_derivation(self) -> Derivation {
-        Derivation {
-            store_dir: self.store_dir,
-            name: self.name,
-            outputs: self.outputs,
-            input_derivations: self.input_derivations,
-            input_sources: self.input_sources,
-            system: self.system,
-            builder: self.builder,
-            arguments: self.arguments,
-            environment: self.environment,
-            structured_attrs: self.structured_attrs,
-            aterm_size_hint: self.aterm_size_hint,
+        let mut drv = self.inner;
+        // Drop generated bindings when editing removes an output or changes
+        // its addressing mode. Keep ordinary, explicitly edited values.
+        for (name, path) in self.original_bindings {
+            if matches!(
+                self.outputs.get(&name),
+                Some(OutputSpec::InputAddressed | OutputSpec::Fixed(_))
+            ) {
+                continue;
+            }
+            let Some(value) = drv.environment.get(&name) else {
+                continue;
+            };
+            let generated = match path {
+                None => value.is_empty(),
+                Some(path) => value == path.to_absolute_path_in(&drv.store_dir).as_bytes(),
+            };
+            if generated {
+                drv.environment.remove(&name);
+            }
         }
+        drv.outputs = self
+            .outputs
+            .into_iter()
+            .map(|(name, spec)| (name, spec.into_unresolved()))
+            .collect();
+        drv
     }
 }
 
@@ -433,6 +495,29 @@ impl ValidatedDerivation {
         self.0.into_builder()
     }
 
+    /// Classify the validated output declarations.
+    #[must_use]
+    pub fn derivation_type(&self) -> DerivationType {
+        self.0
+            .derivation_type()
+            .expect("validated outputs are consistent")
+    }
+
+    /// Look up one declared output without allocating an output map.
+    #[must_use]
+    pub fn resolved_output(&self, name: &str) -> Option<ResolvedOutput<'_>> {
+        self.0
+            .resolved_output(name)
+            .expect("validated output has a valid path")
+    }
+
+    /// Resolve outputs on demand in name order.
+    pub fn iter_resolved_outputs(&self) -> impl Iterator<Item = (&str, ResolvedOutput<'_>)> {
+        self.0
+            .iter_resolved_outputs()
+            .map(|item| item.expect("validated output has a valid path"))
+    }
+
     /// Resolve output paths without a remaining semantic error case.
     #[must_use]
     pub fn resolved_outputs(&self) -> BTreeMap<String, DerivationOutput> {
@@ -500,56 +585,6 @@ impl ValidatedDerivation {
         features
     }
 
-    /// Resolve dynamic input placeholders using already-realised store paths.
-    ///
-    /// This performs only the pure rewrite step. Building input derivations,
-    /// loading generated `.drv` files, and deciding which paths are realised
-    /// leaves remain the caller's responsibility.
-    pub fn resolve_dynamic_inputs(
-        self,
-        resolution: DynamicInputResolution,
-    ) -> Result<ValidatedDerivation, Error> {
-        let store_dir = self.0.store_dir.clone();
-        let mut rewrites = BTreeMap::new();
-        for replacement in resolution.replacements {
-            let placeholder = store_path::downstream_placeholder(
-                &replacement.base_derivation,
-                &replacement.output_chain,
-            )?;
-            let realised_path = replacement.realised_path.to_absolute_path_in(&store_dir);
-            if let Some(previous) = rewrites.insert(placeholder.clone(), realised_path.clone())
-                && previous != realised_path
-            {
-                return Err(Error::InvalidDerivation(format!(
-                    "conflicting dynamic input resolutions for placeholder {placeholder}"
-                )));
-            }
-        }
-
-        let mut builder = self.into_builder();
-        builder.input_derivations_mut().clear();
-        builder.input_sources_mut().extend(resolution.input_sources);
-        let rewritten_builder = replace_string(builder.builder(), &rewrites);
-        *builder.builder_mut() = rewritten_builder;
-        for argument in builder.arguments_mut() {
-            *argument = replace_string(argument, &rewrites);
-        }
-        let environment = std::mem::take(builder.environment_mut());
-        builder
-            .environment_mut()
-            .extend(environment.into_iter().map(|(key, value)| {
-                (
-                    replace_string(&key, &rewrites),
-                    replace_bytes(&value, &rewrites),
-                )
-            }));
-        if let Some(attrs) = builder.structured_attrs_mut().take() {
-            let json = replace_bytes(attrs.canonical_json(), &rewrites);
-            *builder.structured_attrs_mut() = Some(StructuredAttrs::from_json_bytes(json)?);
-        }
-        builder.build()
-    }
-
     /// Parse the ordinary `exportReferencesGraph` environment option.
     pub fn export_references_graph(&self) -> Result<Vec<ExportReferencesGraph>, Error> {
         let Some(value) = self.0.environment.get("exportReferencesGraph") else {
@@ -592,31 +627,6 @@ impl ValidatedDerivation {
             .drv_path()
             .expect("validated derivation has a valid .drv store-path name")
     }
-}
-
-fn replace_string(value: &str, rewrites: &BTreeMap<String, String>) -> String {
-    rewrites.iter().fold(value.to_owned(), |value, (from, to)| {
-        value.replace(from, to)
-    })
-}
-
-fn replace_bytes(value: &[u8], rewrites: &BTreeMap<String, String>) -> Vec<u8> {
-    rewrites.iter().fold(value.to_vec(), |value, (from, to)| {
-        replace_one_bytes(&value, from.as_bytes(), to.as_bytes())
-    })
-}
-
-fn replace_one_bytes(value: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    debug_assert!(!from.is_empty());
-    let mut replaced = Vec::with_capacity(value.len());
-    let mut rest = value;
-    while let Some(position) = rest.windows(from.len()).position(|window| window == from) {
-        replaced.extend_from_slice(&rest[..position]);
-        replaced.extend_from_slice(to);
-        rest = &rest[position + from.len()..];
-    }
-    replaced.extend_from_slice(rest);
-    replaced
 }
 
 fn valid_export_references_graph_file_name(name: &str) -> bool {

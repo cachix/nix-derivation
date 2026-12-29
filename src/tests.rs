@@ -185,7 +185,7 @@ fn masked_serialization_clears_output_path_and_environment_value() {
 }
 
 #[test]
-fn actual_input_hash_collisions_union_output_names() {
+fn modulo_writer_serializes_requested_output_names() {
     let input_a = "/nix/store/00000000000000000000000000000000-a.drv";
     let input_b = "/nix/store/00000000000000000000000000000000-b.drv";
     let bytes = format!(
@@ -193,11 +193,8 @@ fn actual_input_hash_collisions_union_output_names() {
     );
     let derivation = Derivation::from_aterm_bytes(bytes.as_bytes(), "example").unwrap();
     let hash = [0x12; 32];
-    let mut actual = BTreeMap::new();
-    actual.insert(
-        DerivationModuloHash::new(hash),
-        BTreeSet::from(["dev".to_owned(), "out".to_owned()]),
-    );
+    let names = BTreeSet::from(["dev".to_owned(), "out".to_owned()]);
+    let actual = BTreeMap::from([(DerivationModuloHash::new(hash), &names)]);
     let mut serialized = Vec::new();
     write::serialize_input_modulo(&derivation, &mut serialized, &actual).unwrap();
     assert!(
@@ -670,7 +667,7 @@ fn validation_rejects_invalid_output_type_combinations() {
         let derivation = Derivation::from_aterm_bytes(bytes.as_bytes(), "invalid").unwrap();
         assert!(matches!(
             derivation.validate(),
-            Err(Error::InvalidDerivation(_))
+            Err(Error::InvalidDerivation(_) | Error::MixedOutputTypes { .. })
         ));
         assert!(
             derivation
@@ -700,7 +697,7 @@ fn validation_checks_nix_derived_output_paths_and_environment() {
         Derivation::from_aterm_bytes(&wrong_path, "example")
             .unwrap()
             .validate(),
-        Err(Error::InvalidDerivation(_))
+        Err(Error::OutputPathMismatch { .. })
     ));
 
     let missing_environment = aterm(&format!("(\"out\",\"{EXPECTED}\",\"\",\"\")"), "");
@@ -708,7 +705,7 @@ fn validation_checks_nix_derived_output_paths_and_environment() {
         Derivation::from_aterm_bytes(&missing_environment, "example")
             .unwrap()
             .validate(),
-        Err(Error::InvalidDerivation(_))
+        Err(Error::MissingOutputEnvironment(name)) if name == "out"
     ));
 
     let input_path = "/nix/store/00000000000000000000000000000000-input.drv";

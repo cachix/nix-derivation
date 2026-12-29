@@ -78,14 +78,7 @@ pub(super) fn parse(bytes: &[u8], name: &str, store_dir: StoreDir) -> Result<Der
         structured_attrs,
         aterm_size_hint: bytes.len(),
     };
-    // Fixed-output serialization derives the path from these out-of-band
-    // names. Validate it once so later canonical serialization is infallible.
-    for (output_name, output) in &derivation.outputs {
-        if matches!(output, Output::Fixed { .. }) {
-            output.path_in(&derivation.store_dir, name, output_name)?;
-        }
-    }
-    Ok(derivation)
+    derivation.finish_parse()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +93,7 @@ struct Parser<'a> {
     store_dir: &'a StoreDir,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn fail<T>(&self, message: impl Into<String>) -> Result<T, Error> {
         Err(Error::Parse {
             offset: self.pos,
@@ -133,7 +126,7 @@ impl Parser<'_> {
         Ok(self.bytes_cow()?.into_owned())
     }
 
-    fn bytes_cow(&mut self) -> Result<Cow<'_, [u8]>, Error> {
+    fn bytes_cow(&mut self) -> Result<Cow<'a, [u8]>, Error> {
         self.expect(b"\"")?;
         let start = self.pos;
         let mut cursor = self.pos;
@@ -230,13 +223,12 @@ impl Parser<'_> {
     }
 
     fn store_path(&mut self, field: &'static str) -> Result<StorePath, Error> {
-        let bytes = self.bytes()?;
-        self.store_dir
-            .parse_path(&bytes)
-            .map_err(|error| Error::Parse {
-                offset: self.pos,
-                message: format!("invalid {field}: {error}"),
-            })
+        let store_dir = self.store_dir;
+        let result = store_dir.parse_path(&self.bytes_cow()?);
+        result.map_err(|error| Error::Parse {
+            offset: self.pos,
+            message: format!("invalid {field}: {error}"),
+        })
     }
 
     fn store_path_set(&mut self) -> Result<BTreeSet<StorePath>, Error> {
@@ -283,11 +275,11 @@ impl Parser<'_> {
         self.expect(b"(")?;
         let output_name = self.string("output name")?;
         self.expect(b",")?;
-        let path = self.bytes()?;
+        let path = self.bytes_cow()?;
         self.expect(b",")?;
-        let method_algo = self.bytes()?;
+        let method_algo = self.bytes_cow()?;
         self.expect(b",")?;
-        let hash = self.bytes()?;
+        let hash = self.bytes_cow()?;
         self.expect(b")")?;
 
         let output = if method_algo.is_empty() {
@@ -305,7 +297,7 @@ impl Parser<'_> {
                     offset: self.pos,
                     message: error.to_string(),
                 })?;
-            if hash == b"impure" {
+            if hash.as_ref() == b"impure" {
                 if !path.is_empty() {
                     return self.fail("impure output must not specify a path");
                 }

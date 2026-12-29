@@ -395,3 +395,187 @@ fn export_references_graph_uses_the_logical_store_directory() {
         .unwrap();
     assert_eq!(graph[0].root, expected);
 }
+
+#[test]
+fn callback_resolution_matches_nix_without_intermediate_lookups() {
+    let input = include_str!("fixtures/try-resolve-input.aterm").trim_end();
+    let expected = include_str!("fixtures/try-resolve-output.aterm").trim_end();
+    let leaf: StorePath = "/nix/store/rlfrx4f4h10kajkh27vxp99d9xfcl4lx-try-resolve-generated"
+        .parse()
+        .unwrap();
+    let drv = nix_derivation::ValidatedDerivation::from_aterm_bytes(
+        input.as_bytes(),
+        "try-resolve-consumer",
+    )
+    .unwrap();
+    let mut lookups = 0;
+    let resolved = drv
+        .try_resolve_dynamic_inputs(|path| {
+            lookups += 1;
+            assert_eq!(path.components().1, ["out", "out"]);
+            Ok::<_, ()>(leaf.clone())
+        })
+        .unwrap();
+    assert_eq!(lookups, 1);
+    assert_eq!(resolved.input_sources(), &BTreeSet::from([leaf]));
+    assert_eq!(resolved.to_aterm_bytes(), expected.as_bytes());
+}
+
+#[test]
+fn resolution_reports_the_failed_chain_and_checks_source_sets() {
+    let drv = dynamic_consumer([], [], None);
+    let error = drv
+        .clone()
+        .try_resolve_dynamic_inputs(|path| {
+            if path.components().1 == ["generated", "nested", "out"] {
+                Err("missing")
+            } else {
+                Ok(LEAF_PATH.parse().unwrap())
+            }
+        })
+        .unwrap_err();
+    assert!(
+        matches!(error, nix_derivation::DynamicResolutionError::Resolve { path, error: "missing" }
+        if path.components().1 == ["generated","nested","out"])
+    );
+    let replacements = [
+        vec!["direct"],
+        vec!["generated", "out"],
+        vec!["generated", "nested", "out"],
+    ]
+    .into_iter()
+    .map(|chain| DynamicOutputReplacement {
+        base_derivation: BASE_DRV.parse().unwrap(),
+        output_chain: chain.into_iter().map(str::to_owned).collect(),
+        realised_path: LEAF_PATH.parse().unwrap(),
+    })
+    .collect();
+    let result = drv.resolve_dynamic_inputs(DynamicInputResolution {
+        replacements,
+        input_sources: BTreeSet::new(),
+    });
+    assert!(
+        matches!(result, Err(Error::InvalidDerivation(message)) if message.contains("sources"))
+    );
+}
+
+#[test]
+fn callback_handles_siblings_binary_values_and_escaped_store_directories() {
+    let store = StoreDir::new("/work/quoted\"store\\dir").unwrap();
+    let base: StorePath = BASE_DRV.parse().unwrap();
+    let leaf: StorePath = LEAF_PATH.parse().unwrap();
+    let other: StorePath = OTHER_PATH.parse().unwrap();
+    let generated: StorePath = GENERATED_DRV.parse().unwrap();
+    let path_a = store_path::downstream_placeholder(&base, ["a", "out"]).unwrap();
+    let path_b = store_path::downstream_placeholder(&base, ["b", "out"]).unwrap();
+    let intermediate = store_path::downstream_placeholder(&base, ["a"]).unwrap();
+    let both = format!("{path_a}{path_b}{path_a}");
+    let tree = InputDerivation::default()
+        .with_dynamic_output("a", InputDerivation::new(["out"]))
+        .unwrap()
+        .with_dynamic_output("b", InputDerivation::new(["out"]))
+        .unwrap();
+    let drv = DerivationBuilder::new_in_store(store.clone(), "consumer", "x", "builder")
+        .input_addressed_output("out")
+        .input_derivation(base, tree)
+        .argument(intermediate)
+        .environment("binary", [&[0xff][..], both.as_bytes(), &[0xfe]].concat())
+        .structured_attrs(
+            StructuredAttrs::from_json_bytes(
+                serde_json::to_vec(&serde_json::json!({path_b.clone(): path_a})).unwrap(),
+            )
+            .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let resolved = drv
+        .try_resolve_dynamic_inputs(|path| {
+            Ok::<_, ()>(match path.components().1.as_slice() {
+                ["a"] => generated.clone(),
+                ["a", "out"] => leaf.clone(),
+                ["b", "out"] => other.clone(),
+                chain => panic!("unexpected lookup {chain:?}"),
+            })
+        })
+        .unwrap();
+    let a = store.render_path(&leaf);
+    let b = store.render_path(&other);
+    assert_eq!(resolved.arguments(), [store.render_path(&generated)]);
+    assert_eq!(resolved.input_sources(), &BTreeSet::from([leaf, other]));
+    assert_eq!(
+        resolved.environment()["binary"],
+        [&[0xff][..], format!("{a}{b}{a}").as_bytes(), &[0xfe]].concat()
+    );
+    assert_eq!(resolved.structured_attrs().unwrap().get(&b).unwrap(), &a);
+    resolved.validate().unwrap();
+}
+
+#[test]
+fn scratch_paths_and_reference_graphs_can_be_supplied_together() {
+    let drv = DerivationBuilder::new("pkg", "x", "builder")
+        .output(
+            "out",
+            Output::Floating {
+                method: ContentAddressMethod::Nar,
+                hash_algorithm: HashAlgorithm::Sha256,
+            },
+        )
+        .structured_attrs(
+            StructuredAttrs::from_json_bytes(br#"{"exportReferencesGraph":{"closure":[]}}"#)
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let paths = std::collections::BTreeMap::from([("out".into(), LEAF_PATH.parse().unwrap())]);
+    let graphs = std::collections::BTreeMap::from([(
+        "closure".into(),
+        serde_json::json!([{"path":OTHER_PATH}]),
+    )]);
+    let files = drv
+        .structured_attrs_files_with_paths_and_graphs(&paths, &graphs)
+        .unwrap()
+        .unwrap();
+    let attrs: serde_json::Value = serde_json::from_slice(&files.json).unwrap();
+    assert_eq!(attrs["outputs"]["out"], LEAF_PATH);
+    assert_eq!(attrs["closure"], graphs["closure"]);
+}
+
+#[test]
+fn shared_placeholder_requires_consistent_realized_paths() {
+    // These two input declarations name the same output basename and share
+    // the same store digest. The placeholder cannot distinguish them.
+    let first = StorePath::from_parts([0; 20], "pkg.drv").unwrap();
+    let second = StorePath::from_parts([0; 20], "pkg-dev.drv").unwrap();
+    let placeholder = store_path::downstream_placeholder(&first, ["dev"]).unwrap();
+    assert_eq!(
+        placeholder,
+        store_path::downstream_placeholder(&second, ["out"]).unwrap()
+    );
+    let drv = DerivationBuilder::new("pkg", "system", "builder")
+        .input_addressed_output("out")
+        .input_derivation(first.clone(), InputDerivation::new(["dev"]))
+        .input_derivation(second, InputDerivation::new(["out"]))
+        .argument(placeholder)
+        .build_with_input_hashes(|_| nix_derivation::InputDerivationHash::Deferred)
+        .unwrap();
+
+    let result = drv.clone().try_resolve_dynamic_inputs(|path| {
+        let realized = if path.base() == &first {
+            LEAF_PATH
+        } else {
+            OTHER_PATH
+        };
+        realized.parse()
+    });
+    assert!(matches!(
+        result,
+        Err(nix_derivation::DynamicResolutionError::Derivation(
+            Error::InvalidDerivation(_)
+        ))
+    ));
+    let same = drv
+        .try_resolve_dynamic_inputs(|_| LEAF_PATH.parse())
+        .unwrap();
+    assert_eq!(same.arguments(), [LEAF_PATH]);
+    assert_eq!(same.input_sources().len(), 1);
+}

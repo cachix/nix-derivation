@@ -62,7 +62,13 @@ pub enum Error {
         /// Store path supplied as the downstream placeholder's base.
         path: StorePath,
     },
-    /// A downstream dynamic-output placeholder used an invalid output name.
+    /// A named output selection cannot be empty.
+    #[error("use * to request all outputs")]
+    EmptyOutputSelection,
+    /// A parsed derived path is deeper than the supported dynamic input tree.
+    #[error("derived path exceeds the dynamic input depth limit")]
+    DerivedPathTooDeep,
+    /// An output name is invalid.
     #[error("invalid output name {0:?}")]
     InvalidOutputName(String),
 }
@@ -136,11 +142,27 @@ impl StoreDir {
     /// Render a complete absolute path in this logical store directory.
     #[must_use]
     pub fn render_path(&self, path: &StorePath) -> String {
-        if self.0 == "/" {
-            format!("/{}", path.to_basename())
-        } else {
-            format!("{}/{}", self.0, path.to_basename())
+        let mut rendered = String::with_capacity(self.0.len() + DIGEST_CHARS + 2 + path.name.len());
+        self.push_path(&mut rendered, path);
+        rendered
+    }
+
+    fn push_path(&self, out: &mut String, path: &StorePath) {
+        out.push_str(&self.0);
+        if self.0 != "/" {
+            out.push('/');
         }
+        path.push_basename(out);
+    }
+
+    pub(crate) fn hash_path(&self, digest: &mut Sha256, path: &StorePath) {
+        digest.update(self.as_str());
+        if self.as_str() != "/" {
+            digest.update(b"/");
+        }
+        digest.update(nixbase32::encode_fixed::<DIGEST_CHARS>(path.digest()));
+        digest.update(b"-");
+        digest.update(path.name());
     }
 
     /// Construct a text-addressed path in this logical store directory.
@@ -153,10 +175,8 @@ impl StoreDir {
     where
         I: IntoIterator<Item = &'a StorePath>,
     {
-        let references = references.into_iter().cloned().collect();
-        let ty = make_type(self, "text", &references, false);
-        let digest: [u8; 32] = Sha256::digest(content).into();
-        make_store_path(self, &ty, &NixHash::Sha256(digest), name)
+        let digest = Sha256::digest(content).into();
+        self.build_ca_path(name, &CAHash::Text(digest), references, false)
     }
 
     /// Construct a path from a Nix content address and its references.
@@ -170,7 +190,7 @@ impl StoreDir {
     where
         I: IntoIterator<Item = &'a StorePath>,
     {
-        let references = references.into_iter().cloned().collect();
+        let references = references.into_iter().collect();
         match ca {
             CAHash::Text(digest) => {
                 if self_reference {
@@ -178,39 +198,33 @@ impl StoreDir {
                 }
                 make_store_path(
                     self,
-                    &make_type(self, "text", &references, false),
+                    hash_type(self, "text", &references, false),
                     &NixHash::Sha256(*digest),
                     name,
                 )
             }
             CAHash::Nar(NixHash::Sha256(digest)) => make_store_path(
                 self,
-                &make_type(self, "source", &references, self_reference),
+                hash_type(self, "source", &references, self_reference),
                 &NixHash::Sha256(*digest),
                 name,
             ),
             CAHash::Git(hash) if !matches!(hash, NixHash::Sha1(_) | NixHash::Sha256(_)) => {
                 Err(Error::InvalidGitHashAlgorithm(hash.algorithm()))
             }
-            CAHash::Flat(hash) | CAHash::Nar(hash) | CAHash::Git(hash) => {
+            CAHash::Flat(_) | CAHash::Nar(_) | CAHash::Git(_) => {
                 if !references.is_empty() || self_reference {
                     return Err(Error::ReferencesNotAllowed {
                         method: ca.method(),
                     });
                 }
-                let ingestion_prefix = match ca {
-                    CAHash::Flat(_) => "",
-                    CAHash::Nar(_) => "r:",
-                    CAHash::Git(_) => "git:",
-                    CAHash::Text(_) => unreachable!(),
-                };
-                let payload = format!(
-                    "fixed:out:{ingestion_prefix}{}:{}:",
-                    hash.algorithm(),
-                    encode_hex(hash.digest_as_bytes())
-                );
-                let digest: [u8; 32] = Sha256::digest(payload.as_bytes()).into();
-                make_store_path(self, "output:out", &NixHash::Sha256(digest), name)
+                let digest = ca.fixed_output_prefix().finalize().into();
+                make_store_path(
+                    self,
+                    Sha256::new().chain_update(b"output:out"),
+                    &NixHash::Sha256(digest),
+                    name,
+                )
             }
         }
     }
@@ -222,10 +236,13 @@ impl StoreDir {
         output_name: &str,
         drv_name: &str,
     ) -> Result<StorePath, Error> {
+        validate_output_name(output_name)?;
         let name = output_path_name(drv_name, output_name)?;
         make_store_path(
             self,
-            &format!("output:{output_name}"),
+            Sha256::new()
+                .chain_update(b"output:")
+                .chain_update(output_name),
             &NixHash::Sha256(output_path_modulo.into_bytes()),
             &name,
         )
@@ -357,7 +374,16 @@ impl StorePath {
     #[must_use]
     /// Render `<digest>-<name>` without [`STORE_DIR`].
     pub fn to_basename(&self) -> String {
-        format!("{}-{}", nixbase32::encode(&self.digest), self.name)
+        let mut basename = String::with_capacity(DIGEST_CHARS + 1 + self.name.len());
+        self.push_basename(&mut basename);
+        basename
+    }
+
+    fn push_basename(&self, out: &mut String) {
+        let hash = nixbase32::encode_fixed::<DIGEST_CHARS>(&self.digest);
+        out.push_str(std::str::from_utf8(&hash).expect("nixbase32 is ASCII"));
+        out.push('-');
+        out.push_str(&self.name);
     }
 }
 
@@ -406,8 +432,11 @@ pub fn output_path_name(drv_name: &str, output_name: &str) -> Result<String, Err
 /// Return the value produced by `builtins.placeholder output_name`.
 #[must_use]
 pub fn hash_placeholder(output_name: &str) -> String {
-    let digest = Sha256::digest(format!("nix-output:{output_name}").as_bytes());
-    format!("/{}", nixbase32::encode(&digest))
+    let digest = Sha256::new()
+        .chain_update(b"nix-output:")
+        .chain_update(output_name)
+        .finalize();
+    render_placeholder(&digest.into())
 }
 
 /// Return Nix's placeholder for an output reached through dynamic derivations.
@@ -438,11 +467,13 @@ where
         .strip_suffix(".drv")
         .ok_or_else(|| Error::NotADerivation { path: base.clone() })?;
     let output_path_name = output_path_name(drv_name, first)?;
-    let upstream_clear = format!(
-        "nix-upstream-output:{}:{output_path_name}",
-        nixbase32::encode(base.digest())
-    );
-    let mut digest: [u8; 32] = Sha256::digest(upstream_clear.as_bytes()).into();
+    let mut digest: [u8; 32] = Sha256::new()
+        .chain_update(b"nix-upstream-output:")
+        .chain_update(nixbase32::encode_fixed::<DIGEST_CHARS>(base.digest()))
+        .chain_update(b":")
+        .chain_update(output_path_name)
+        .finalize()
+        .into();
 
     for output_name in output_names {
         let output_name = output_name.as_ref();
@@ -450,11 +481,19 @@ where
         digest = downstream_placeholder_digest(digest, output_name);
     }
 
-    Ok(format!("/{}", nixbase32::encode(&digest)))
+    Ok(render_placeholder(&digest))
 }
 
-fn validate_output_name(name: &str) -> Result<(), Error> {
-    if name == "drv" || validate_name(name).is_err() {
+fn render_placeholder(digest: &[u8; 32]) -> String {
+    let encoded = nixbase32::encode_fixed::<52>(digest);
+    let mut path = String::with_capacity(1 + encoded.len());
+    path.push('/');
+    path.push_str(std::str::from_utf8(&encoded).expect("Nix base32 is ASCII"));
+    path
+}
+
+pub(crate) fn validate_output_name(name: &str) -> Result<(), Error> {
+    if matches!(name, "drv" | "__json") || validate_name(name).is_err() {
         Err(Error::InvalidOutputName(name.to_owned()))
     } else {
         Ok(())
@@ -468,26 +507,34 @@ fn downstream_placeholder_digest(previous: [u8; 32], output_name: &str) -> [u8; 
     for (index, byte) in previous.into_iter().enumerate() {
         compressed[index % compressed.len()] ^= byte;
     }
-    let clear = format!(
-        "nix-computed-output:{}:{output_name}",
-        nixbase32::encode(&compressed)
-    );
-    Sha256::digest(clear.as_bytes()).into()
+    Sha256::new()
+        .chain_update(b"nix-computed-output:")
+        .chain_update(nixbase32::encode_fixed::<DIGEST_CHARS>(&compressed))
+        .chain_update(b":")
+        .chain_update(output_name)
+        .finalize()
+        .into()
 }
 
 fn make_store_path(
     store_dir: &StoreDir,
-    ty: &str,
+    fingerprint: Sha256,
     hash: &NixHash,
     name: &str,
 ) -> Result<StorePath, Error> {
-    validate_name(name)?;
-    let fingerprint = format!(
-        "{ty}:{}:{}:{store_dir}:{name}",
-        hash.algorithm(),
-        encode_hex(hash.digest_as_bytes())
-    );
-    let full_digest = Sha256::digest(fingerprint.as_bytes());
+    let full_digest = fingerprint
+        .chain_update(b":")
+        .chain_update(hash.algorithm().as_str())
+        .chain_update(b":")
+        .chain_update(crate::hash::digest_hex(
+            hash.digest_as_bytes(),
+            &mut [0; 128],
+        ))
+        .chain_update(b":")
+        .chain_update(store_dir.as_str())
+        .chain_update(b":")
+        .chain_update(name)
+        .finalize();
     let mut digest = [0u8; DIGEST_LEN];
     for (index, byte) in full_digest.iter().enumerate() {
         digest[index % DIGEST_LEN] ^= byte;
@@ -495,31 +542,21 @@ fn make_store_path(
     StorePath::from_parts(digest, name)
 }
 
-fn make_type(
+fn hash_type(
     store_dir: &StoreDir,
     prefix: &str,
-    references: &BTreeSet<StorePath>,
+    references: &BTreeSet<&StorePath>,
     self_reference: bool,
-) -> String {
-    let mut ty = prefix.to_owned();
+) -> Sha256 {
+    let mut ty = Sha256::new().chain_update(prefix);
     for reference in references {
-        ty.push(':');
-        ty.push_str(&reference.to_absolute_path_in(store_dir));
+        ty.update(b":");
+        store_dir.hash_path(&mut ty, reference);
     }
     if self_reference {
-        ty.push_str(":self");
+        ty.update(b":self");
     }
     ty
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0xf) as usize] as char);
-    }
-    encoded
 }
 
 #[cfg(test)]

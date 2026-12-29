@@ -22,10 +22,10 @@ struct WireVersion {
 }
 
 #[derive(Deserialize)]
-struct WireDerivation {
+struct WireDerivation<'a> {
     version: u64,
     name: String,
-    outputs: BTreeMap<String, Value>,
+    outputs: BTreeMap<String, BTreeMap<String, &'a RawValue>>,
     inputs: WireInputs,
     system: String,
     builder: String,
@@ -33,17 +33,18 @@ struct WireDerivation {
     env: BTreeMap<String, String>,
     #[serde(
         rename = "structuredAttrs",
+        borrow,
         default,
         deserialize_with = "deserialize_present"
     )]
-    structured_attrs: Option<Value>,
+    structured_attrs: Option<&'a RawValue>,
 }
 
-fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Value::deserialize(deserializer).map(Some)
+    <&RawValue>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -68,7 +69,7 @@ struct EncodedDerivation<'a> {
     name: &'a str,
     outputs: BTreeMap<&'a str, Value>,
     #[serde(rename = "structuredAttrs", skip_serializing_if = "Option::is_none")]
-    structured_attrs: Option<Box<RawValue>>,
+    structured_attrs: Option<&'a RawValue>,
     system: &'a str,
     version: u64,
 }
@@ -165,7 +166,7 @@ fn from_wire(wire: WireDerivation, store_dir: StoreDir) -> Result<Derivation, Er
     let outputs = wire
         .outputs
         .into_iter()
-        .map(|(name, output)| Ok((name, parse_output(output)?)))
+        .map(|(name, output)| Ok((name, parse_output(&output)?)))
         .collect::<Result<_, Error>>()?;
     let input_sources = wire
         .inputs
@@ -181,14 +182,10 @@ fn from_wire(wire: WireDerivation, store_dir: StoreDir) -> Result<Derivation, Er
         .collect::<Result<_, Error>>()?;
     let structured_attrs = wire
         .structured_attrs
-        .map(|value| {
-            serde_json::to_vec(&value)
-                .map_err(|error| Error::Json(error.to_string()))
-                .and_then(StructuredAttrs::from_json_bytes)
-        })
+        .map(|value| StructuredAttrs::from_json_bytes(value.get().as_bytes()))
         .transpose()?;
 
-    Ok(Derivation {
+    Derivation {
         store_dir,
         name: wire.name,
         outputs,
@@ -204,13 +201,15 @@ fn from_wire(wire: WireDerivation, store_dir: StoreDir) -> Result<Derivation, Er
             .collect(),
         structured_attrs,
         aterm_size_hint,
-    })
+    }
+    .finish_parse()
 }
 
 fn bytes_size_hint(wire: &WireDerivation) -> usize {
     256 + wire.name.len()
         + wire.system.len()
         + wire.builder.len()
+        + wire.structured_attrs.map_or(0, |raw| raw.get().len())
         + wire.args.iter().map(String::len).sum::<usize>()
         + wire
             .env
@@ -231,39 +230,41 @@ fn parse_input(wire: WireInput, depth: usize) -> Result<InputDerivation, Error> 
     }
     let mut input = InputDerivation::new(wire.outputs);
     for (name, child) in wire.dynamic_outputs {
-        input.insert_dynamic_output(name, parse_input(child, depth + 1)?)?;
+        // Depth is checked on descent, so avoid walking every completed subtree.
+        input
+            .dynamic_outputs
+            .insert(name, parse_input(child, depth + 1)?);
     }
     Ok(input)
 }
 
-fn parse_output(value: Value) -> Result<Output, Error> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| Error::Json("derivation output must be an object".to_owned()))?;
-    let keys = object.keys().map(String::as_str).collect::<BTreeSet<_>>();
+fn parse_output(object: &BTreeMap<String, &RawValue>) -> Result<Output, Error> {
+    let has = |keys: &[&str]| {
+        object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
+    };
 
-    if keys == BTreeSet::from(["path"]) {
+    if has(&["path"]) {
         return Ok(Output::InputAddressed {
-            path: parse_store_path(string_field(object, "path")?)?,
+            path: parse_store_path(&string_field(object, "path")?)?,
         });
     }
-    if keys == BTreeSet::from(["hash", "method"]) {
+    if has(&["hash", "method"]) {
         let method: ContentAddressMethod = string_field(object, "method")?.parse()?;
-        let hash = NixHash::parse_sri(string_field(object, "hash")?)?;
+        let hash = NixHash::parse_sri(&string_field(object, "hash")?)?;
         return Ok(Output::Fixed {
             ca: CAHash::from_parts(method, hash.algorithm(), hash.digest_as_bytes())?,
         });
     }
-    if keys == BTreeSet::from(["hashAlgo", "method"]) {
+    if has(&["hashAlgo", "method"]) {
         return Ok(Output::Floating {
             method: string_field(object, "method")?.parse()?,
             hash_algorithm: string_field(object, "hashAlgo")?.parse()?,
         });
     }
-    if keys.is_empty() {
+    if object.is_empty() {
         return Ok(Output::Deferred);
     }
-    if keys == BTreeSet::from(["hashAlgo", "impure", "method"]) {
+    if has(&["hashAlgo", "impure", "method"]) {
         return Ok(Output::Impure {
             method: string_field(object, "method")?.parse()?,
             hash_algorithm: string_field(object, "hashAlgo")?.parse()?,
@@ -273,30 +274,50 @@ fn parse_output(value: Value) -> Result<Output, Error> {
     Err(Error::Json("invalid JSON for derivation output".to_owned()))
 }
 
-fn string_field<'a>(object: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> {
-    object
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Error::Json(format!("derivation output field {key:?} must be a string")))
+fn string_field(object: &BTreeMap<String, &RawValue>, key: &str) -> Result<String, Error> {
+    serde_json::from_str(object[key].get())
+        .map_err(|_| Error::Json(format!("derivation output field {key:?} must be a string")))
 }
 
 /// Convert a derivation to Nix's JSON version 4 value tree.
 pub fn to_value(derivation: &Derivation) -> Result<Value, Error> {
-    serde_json::to_value(encoded(derivation)?).map_err(|error| Error::Json(error.to_string()))
+    let wire = encoded(derivation, None)?;
+    // RawValue's private Serde markers are also valid attribute names.
+    // Keep the original value tree when the caller requests a tree.
+    let mut value = serde_json::to_value(wire).map_err(|error| Error::Json(error.to_string()))?;
+    if let Some(attrs) = &derivation.structured_attrs {
+        value["structuredAttrs"] = Value::Object(attrs.object().clone());
+    }
+    Ok(value)
 }
 
 /// Serialize a derivation as compact Nix JSON version 4.
 pub fn to_vec(derivation: &Derivation) -> Result<Vec<u8>, Error> {
-    serde_json::to_vec(&encoded(derivation)?).map_err(|error| Error::Json(error.to_string()))
+    serde_json::to_vec(&encoded(derivation, encoded_attrs(derivation)?)?)
+        .map_err(|error| Error::Json(error.to_string()))
 }
 
 /// Stream a derivation as compact Nix JSON version 4.
 pub fn write<W: io::Write + ?Sized>(derivation: &Derivation, writer: &mut W) -> Result<(), Error> {
-    serde_json::to_writer(writer, &encoded(derivation)?)
+    serde_json::to_writer(writer, &encoded(derivation, encoded_attrs(derivation)?)?)
         .map_err(|error| Error::Json(error.to_string()))
 }
 
-fn encoded(derivation: &Derivation) -> Result<EncodedDerivation<'_>, Error> {
+fn encoded_attrs(derivation: &Derivation) -> Result<Option<&RawValue>, Error> {
+    derivation
+        .structured_attrs
+        .as_ref()
+        .map(|attrs| {
+            serde_json::from_slice::<&RawValue>(attrs.canonical_json())
+                .map_err(|error| Error::Json(error.to_string()))
+        })
+        .transpose()
+}
+
+fn encoded<'a>(
+    derivation: &'a Derivation,
+    structured_attrs: Option<&'a RawValue>,
+) -> Result<EncodedDerivation<'a>, Error> {
     let env = derivation
         .environment
         .iter()
@@ -313,19 +334,6 @@ fn encoded(derivation: &Derivation) -> Result<EncodedDerivation<'_>, Error> {
         .iter()
         .map(|(name, output)| Ok((name.as_str(), encode_output(output))))
         .collect::<Result<_, Error>>()?;
-    let structured_attrs = derivation
-        .structured_attrs
-        .as_ref()
-        .map(|attrs| {
-            let canonical = String::from_utf8(attrs.canonical_json().to_vec()).map_err(|_| {
-                Error::InvalidUtf8 {
-                    field: "structured attributes in derivation JSON",
-                }
-            })?;
-            RawValue::from_string(canonical).map_err(|error| Error::Json(error.to_string()))
-        })
-        .transpose()?;
-
     Ok(EncodedDerivation {
         args: &derivation.arguments,
         builder: &derivation.builder,

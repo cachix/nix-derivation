@@ -1,5 +1,6 @@
 use nix_derivation::{
-    DerivedPath, DrvOutput, DrvOutputParseError, SingleDerivedPath, StoreDir, StorePath,
+    DerivedPath, DrvOutput, DrvOutputParseError, OutputSelection, SingleDerivedPath, StoreDir,
+    StorePath,
 };
 
 const BASE: &str = "00000000000000000000000000000000-producer.drv";
@@ -11,12 +12,12 @@ fn path() -> StorePath {
 #[test]
 fn derivation_output_ids_support_basename_and_store_aware_forms() {
     let id: DrvOutput = format!("{BASE}^out").parse().unwrap();
-    assert_eq!(id, DrvOutput::new(path(), "out"));
+    assert_eq!(id, DrvOutput::new(path(), "out").unwrap());
     assert_eq!(id.to_string(), format!("{BASE}^out"));
 
     let store = StoreDir::new("/gnu/store").unwrap();
     let id = DrvOutput::parse_in(&store, &format!("/gnu/store/{BASE}^dev")).unwrap();
-    assert_eq!(id, DrvOutput::new(path(), "dev"));
+    assert_eq!(id, DrvOutput::new(path(), "dev").unwrap());
     assert_eq!(id.render(&store), format!("/gnu/store/{BASE}^dev"));
 
     assert_eq!(
@@ -51,7 +52,7 @@ fn single_derived_paths_preserve_dynamic_chains() {
 #[test]
 fn transport_form_parses_without_owning_store_policy() {
     let parsed: SingleDerivedPath<String> =
-        SingleDerivedPath::<String>::parse("remote/store/path^generated^out");
+        SingleDerivedPath::<String>::parse("remote/store/path^generated^out").unwrap();
     assert_eq!(parsed.components().0, "remote/store/path");
     assert_eq!(parsed.components().1, ["generated", "out"]);
     assert_eq!(parsed.to_string(), "remote/store/path^generated^out");
@@ -67,9 +68,9 @@ fn multi_derived_paths_parse_outputs_specs() {
         DerivedPath::Built {
             drv_path: SingleDerivedPath::Built {
                 drv_path: Box::new(SingleDerivedPath::Opaque(path())),
-                output: "generated".to_owned(),
+                output: "generated".parse().unwrap(),
             },
-            outputs: vec!["dev".to_owned(), "out".to_owned()],
+            outputs: OutputSelection::named(["dev", "out"]).unwrap(),
         }
     );
     assert_eq!(
@@ -84,7 +85,10 @@ fn multi_derived_paths_parse_outputs_specs() {
     let all = DerivedPath::parse_in(&store, &format!("/nix/store/{BASE}^*")).unwrap();
     assert!(matches!(
         all,
-        DerivedPath::Built { outputs, .. } if outputs.is_empty()
+        DerivedPath::Built {
+            outputs: OutputSelection::All,
+            ..
+        }
     ));
 }
 
@@ -110,7 +114,7 @@ fn legacy_forms_parse_and_round_trip() {
         format!("/gnu/store/{BASE}^generated^out")
     );
 
-    let transport = SingleDerivedPath::<String>::parse_legacy("remote/path!generated!out");
+    let transport = SingleDerivedPath::<String>::parse_legacy("remote/path!generated!out").unwrap();
     assert_eq!(transport.components().0, "remote/path");
     assert_eq!(transport.components().1, ["generated", "out"]);
 
@@ -148,7 +152,7 @@ fn opaque_and_all_output_forms_render_exactly() {
 
     let all = DerivedPath::Built {
         drv_path: SingleDerivedPath::Opaque(path()),
-        outputs: Vec::new(),
+        outputs: OutputSelection::All,
     };
     assert_eq!(all.render(&store), format!("/nix/store/{BASE}^*"));
     assert_eq!(all.render_legacy(&store), format!("/nix/store/{BASE}!*"));
@@ -192,15 +196,15 @@ fn base_follows_nested_paths() {
     let nested = SingleDerivedPath::Built {
         drv_path: Box::new(SingleDerivedPath::Built {
             drv_path: Box::new(SingleDerivedPath::Opaque(path())),
-            output: "generated".to_owned(),
+            output: "generated".parse().unwrap(),
         }),
-        output: "out".to_owned(),
+        output: "out".parse().unwrap(),
     };
     assert_eq!(nested.base(), &path());
 
     let derived = DerivedPath::Built {
         drv_path: nested,
-        outputs: vec!["out".to_owned()],
+        outputs: OutputSelection::named(["out"]).unwrap(),
     };
     assert_eq!(derived.base(), &path());
     assert_eq!(DerivedPath::Opaque(path()).base(), &path());
@@ -229,9 +233,9 @@ fn json_matches_nix_derived_path_shapes() {
     let nested = SingleDerivedPath::Built {
         drv_path: Box::new(SingleDerivedPath::Built {
             drv_path: Box::new(opaque),
-            output: "generated".to_owned(),
+            output: "generated".parse().unwrap(),
         }),
-        output: "out".to_owned(),
+        output: "out".parse().unwrap(),
     };
     assert_eq!(
         serde_json::to_value(&nested).unwrap(),
@@ -246,7 +250,7 @@ fn json_matches_nix_derived_path_shapes() {
 
     let named = DerivedPath::Built {
         drv_path: nested,
-        outputs: vec!["out".to_owned(), "dev".to_owned(), "out".to_owned()],
+        outputs: OutputSelection::named(["out", "dev", "out"]).unwrap(),
     };
     assert_eq!(
         serde_json::to_value(&named).unwrap(),
@@ -264,7 +268,7 @@ fn json_matches_nix_derived_path_shapes() {
 
     let all = DerivedPath::Built {
         drv_path: SingleDerivedPath::Opaque(path()),
-        outputs: Vec::new(),
+        outputs: OutputSelection::All,
     };
     assert_eq!(
         serde_json::to_value(&all).unwrap(),
@@ -278,14 +282,14 @@ fn json_matches_nix_derived_path_shapes() {
 
     let transport = SingleDerivedPath::Built {
         drv_path: Box::new(SingleDerivedPath::Opaque("remote/path".to_owned())),
-        output: "out".to_owned(),
+        output: "out".parse().unwrap(),
     };
     assert_eq!(
         serde_json::to_value(transport).unwrap(),
         serde_json::json!({"drvPath": "remote/path", "output": "out"})
     );
 
-    let output = DrvOutput::new(path(), "out");
+    let output = DrvOutput::new(path(), "out").unwrap();
     assert_eq!(
         serde_json::to_value(&output).unwrap(),
         serde_json::json!({"drvPath": BASE, "outputName": "out"})
@@ -293,5 +297,68 @@ fn json_matches_nix_derived_path_shapes() {
     assert_eq!(
         serde_json::to_string(&output).unwrap(),
         format!(r#"{{"drvPath":"{BASE}","outputName":"out"}}"#)
+    );
+}
+
+#[test]
+fn selections_are_canonical_for_equality_hashing_and_rendering() {
+    let named = OutputSelection::named(["out", "dev", "out"]).unwrap();
+    let parsed = "dev,out".parse::<OutputSelection>().unwrap();
+    assert_eq!(
+        std::collections::HashSet::from([named.clone(), parsed]).len(),
+        1
+    );
+    let path = DerivedPath::Built {
+        drv_path: SingleDerivedPath::Opaque(path()),
+        outputs: named,
+    };
+    assert_eq!(path.to_string().parse::<DerivedPath>().unwrap(), path);
+    assert!(OutputSelection::named([] as [&str; 0]).is_err());
+    assert_eq!(
+        "*".parse::<OutputSelection>().unwrap(),
+        OutputSelection::All
+    );
+}
+
+#[test]
+fn single_outputs_and_intermediate_edges_are_checked() {
+    for bad in ["", "*", "drv", "__json", "a,b", "bad name"] {
+        assert!(DrvOutput::new(path(), bad).is_err());
+        assert!(
+            format!("/nix/store/{BASE}^{bad}^out")
+                .parse::<DerivedPath>()
+                .is_err()
+        );
+        assert!(SingleDerivedPath::<String>::parse(&format!("base^{bad}")).is_err());
+        assert!(nix_derivation::OutputName::new(bad).is_err());
+    }
+    let deep = format!("/nix/store/{BASE}{}", "^out".repeat(258));
+    assert!(deep.parse::<SingleDerivedPath>().is_err());
+}
+
+#[test]
+fn single_and_multiple_selections_share_a_depth_limit() {
+    let edge = format!("/nix/store/{BASE}{}", "^out".repeat(257));
+    assert!(edge.parse::<SingleDerivedPath>().is_ok());
+    assert!(edge.parse::<DerivedPath>().is_ok());
+    let too_deep = format!("{edge}^out");
+    assert!(too_deep.parse::<SingleDerivedPath>().is_err());
+    assert!(too_deep.parse::<DerivedPath>().is_err());
+}
+
+#[test]
+fn separators_in_store_directories_are_part_of_the_base() {
+    let store = StoreDir::new("/test^dir/!store").unwrap();
+    let base = store.render_path(&path());
+    assert_eq!(
+        DerivedPath::parse_in(&store, &base).unwrap(),
+        DerivedPath::Opaque(path())
+    );
+    let value = format!("{base}^gen^dev,out");
+    let parsed = DerivedPath::parse_in(&store, &value).unwrap();
+    assert_eq!(parsed.render(&store), value);
+    assert_eq!(
+        DerivedPath::parse_legacy_in(&store, &parsed.render_legacy(&store)).unwrap(),
+        parsed
     );
 }

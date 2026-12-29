@@ -167,7 +167,7 @@ fn builder_rejects_invalid_states() {
             .output("out", output())
             .input_derivation(INPUT_DRV.parse().unwrap(), InputDerivation::new(["out"]),)
             .build(),
-        Err(Error::InvalidDerivation(_))
+        Err(Error::MissingInputHash { .. })
     ));
 }
 
@@ -230,4 +230,127 @@ fn serialization_accepts_a_dynamically_dispatched_writer() {
     let writer: &mut dyn std::io::Write = &mut bytes;
     derivation.write_aterm(writer).unwrap();
     assert_eq!(bytes, derivation.to_aterm_bytes());
+}
+
+#[test]
+fn output_edits_invalidate_old_paths_and_bindings() {
+    use nix_derivation::{DerivationType, OutputSpec};
+    let recipe = || {
+        DerivationBuilder::new("pkg", "system", "builder").output("out", OutputSpec::InputAddressed)
+    };
+    let initial = recipe().input_addressed_output("dev").build().unwrap();
+    let mut edit = initial.into_builder();
+    assert_eq!(edit.outputs()["out"], OutputSpec::InputAddressed);
+    edit.outputs_mut().remove("dev");
+    let single = edit.build().unwrap();
+    assert_eq!(single, recipe().build().unwrap());
+    assert_eq!(single.derivation_type(), DerivationType::InputAddressed);
+    let input = INPUT_DRV.parse().unwrap();
+    let deferred = single
+        .into_builder()
+        .input_derivation(input, InputDerivation::new(["out"]))
+        .build_with_input_hashes(|_| nix_derivation::InputDerivationHash::Deferred)
+        .unwrap();
+    assert!(deferred.environment()["out"].is_empty());
+    assert_eq!(deferred.derivation_type(), DerivationType::Deferred);
+    assert!(deferred.resolved_output("out").unwrap().path.is_none());
+    assert!(deferred.resolved_output("missing").is_none());
+}
+
+#[test]
+fn lazy_resolved_outputs_match_the_owned_map() {
+    use nix_derivation::{CAHash, DerivationType, OutputSpec};
+    use std::borrow::Cow;
+    let recipe = || DerivationBuilder::new("pkg", "system", "builder");
+    let drv = recipe()
+        .input_addressed_output("out")
+        .input_addressed_output("dev")
+        .build()
+        .unwrap();
+    assert!(matches!(
+        drv.resolved_output("out").unwrap().path,
+        Some(Cow::Borrowed(_))
+    ));
+    assert_eq!(
+        drv.iter_resolved_outputs()
+            .map(|(k, v)| (k.to_owned(), v.into_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        drv.resolved_outputs()
+    );
+    let fixed = recipe()
+        .output("out", OutputSpec::Fixed(CAHash::Text([0; 32])))
+        .build()
+        .unwrap();
+    assert_eq!(fixed.derivation_type(), DerivationType::Fixed);
+    let out = fixed.resolved_output("out").unwrap();
+    assert!(matches!(out.path, Some(Cow::Owned(_))));
+    assert_eq!(out.ca_hash, fixed.outputs()["out"].fixed_content_address());
+    assert_eq!(
+        fixed
+            .as_derivation()
+            .resolved_output("out")
+            .unwrap()
+            .unwrap()
+            .into_owned(),
+        fixed.resolved_outputs()["out"]
+    );
+}
+
+#[test]
+fn invalid_algorithms_and_mixed_declarations_are_typed_errors() {
+    use nix_derivation::{ContentAddressMethod::*, HashAlgorithm::*, OutputSpec};
+    let recipe = || DerivationBuilder::new("pkg", "system", "builder");
+    for (method, hash_algorithm) in [(Git, Sha512), (Text, Md5)] {
+        for spec in [
+            OutputSpec::Floating {
+                method,
+                hash_algorithm,
+            },
+            OutputSpec::Impure {
+                method,
+                hash_algorithm,
+            },
+        ] {
+            assert!(matches!(
+                recipe().output("out", spec).build(),
+                Err(Error::InvalidHash(_))
+            ));
+        }
+    }
+    assert!(matches!(
+        recipe()
+            .input_addressed_output("out")
+            .output(
+                "dev",
+                OutputSpec::Floating {
+                    method: Nar,
+                    hash_algorithm: Sha256
+                }
+            )
+            .build(),
+        Err(Error::MixedOutputTypes { .. })
+    ));
+}
+
+#[test]
+fn renaming_a_fixed_recipe_then_replacing_its_output_removes_only_generated_bindings() {
+    use nix_derivation::{CAHash, OutputSpec};
+    let fixed = DerivationBuilder::new("pkg", "system", "builder")
+        .output("out", OutputSpec::Fixed(CAHash::Text([0; 32])))
+        .build()
+        .unwrap();
+    let mut edit = fixed.into_builder();
+    *edit.name_mut() = "renamed".to_owned();
+    edit.outputs_mut().remove("out");
+    let edit = edit.input_addressed_output("dev");
+    let expected =
+        DerivationBuilder::new("renamed", "system", "builder").input_addressed_output("dev");
+    assert_eq!(
+        edit.clone().build().unwrap(),
+        expected.clone().build().unwrap()
+    );
+    assert_eq!(
+        edit.environment("out", "manual").build().unwrap(),
+        expected.environment("out", "manual").build().unwrap()
+    );
 }

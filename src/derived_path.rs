@@ -5,25 +5,160 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::store_path::{self, StoreDir, StorePath};
-use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
+
+/// A validated name for a single output. Wildcards and separators are excluded.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct OutputName(String);
+
+impl OutputName {
+    /// Check the same rules as for builder output declarations.
+    pub fn new(name: impl Into<String>) -> Result<Self, store_path::Error> {
+        let name = name.into();
+        store_path::validate_output_name(&name)?;
+        Ok(Self(name))
+    }
+
+    /// Borrow the validated name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for OutputName {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::borrow::Borrow<str> for OutputName {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<OutputName> for String {
+    fn from(name: OutputName) -> Self {
+        name.0
+    }
+}
+
+impl FromStr for OutputName {
+    type Err = store_path::Error;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::new(name)
+    }
+}
+
+impl fmt::Display for OutputName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A nonempty, deduplicated set of output names.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct NamedOutputs(BTreeSet<OutputName>);
+
+impl NamedOutputs {
+    /// Borrow the names in canonical order.
+    #[must_use]
+    pub fn names(&self) -> &BTreeSet<OutputName> {
+        &self.0
+    }
+}
+
+/// The wildcard or a nonempty set of named outputs in a [`DerivedPath`].
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum OutputSelection {
+    /// Every output, written as `*`.
+    All,
+    /// Explicit names in canonical order. Construct via [`Self::named`].
+    Named(NamedOutputs),
+}
+
+impl OutputSelection {
+    /// Validate and deduplicate output names. An empty list is an error.
+    pub fn named(
+        names: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, store_path::Error> {
+        let names = names
+            .into_iter()
+            .map(OutputName::new)
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if names.is_empty() {
+            return Err(store_path::Error::EmptyOutputSelection);
+        }
+        Ok(Self::Named(NamedOutputs(names)))
+    }
+}
+
+impl FromStr for OutputSelection {
+    type Err = store_path::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "*" {
+            Ok(Self::All)
+        } else {
+            Self::named(text.split(','))
+        }
+    }
+}
+
+impl fmt::Display for OutputSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::All => f.write_str("*"),
+            Self::Named(names) => {
+                for (i, name) in names.names().iter().enumerate() {
+                    if i != 0 {
+                        f.write_str(",")?;
+                    }
+                    f.write_str(name.as_str())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Serialize for OutputSelection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::All => ["*"].serialize(serializer),
+            Self::Named(names) => names.names().serialize(serializer),
+        }
+    }
+}
 
 /// The key identifying one named output of a derivation.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DrvOutput {
     drv_path: StorePath,
-    output_name: String,
+    output_name: OutputName,
 }
 
 impl DrvOutput {
-    /// Construct a derivation-output identifier.
-    #[must_use]
-    pub fn new(drv_path: StorePath, output_name: impl Into<String>) -> Self {
-        Self {
-            drv_path,
-            output_name: output_name.into(),
+    /// Construct an identifier for a named output of a `.drv` file.
+    pub fn new(
+        drv_path: StorePath,
+        output_name: impl Into<String>,
+    ) -> Result<Self, DrvOutputParseError> {
+        if !drv_path.is_derivation() {
+            return Err(DrvOutputParseError::InvalidDerivationPath {
+                message: "expected a .drv file".into(),
+            });
         }
+        let output_name =
+            OutputName::new(output_name).map_err(DrvOutputParseError::InvalidOutputName)?;
+        Ok(Self {
+            drv_path,
+            output_name,
+        })
     }
 
     /// Parse Nix's basename form, `<store-path-basename>^<output-name>`.
@@ -34,7 +169,7 @@ impl DrvOutput {
                 message: error.to_string(),
             }
         })?;
-        Ok(Self::new(drv_path, output_name))
+        Self::new(drv_path, output_name)
     }
 
     /// Parse Nix's store-aware absolute form, `<store-path>^<output-name>`.
@@ -45,7 +180,7 @@ impl DrvOutput {
                 message: error.to_string(),
             }
         })?;
-        Ok(Self::new(drv_path, output_name))
+        Self::new(drv_path, output_name)
     }
 
     /// Derivation store path in this identifier.
@@ -57,7 +192,7 @@ impl DrvOutput {
     /// Name of the derivation output.
     #[must_use]
     pub fn output_name(&self) -> &str {
-        &self.output_name
+        self.output_name.as_str()
     }
 
     /// Render Nix's absolute form using the supplied logical store directory.
@@ -112,6 +247,9 @@ fn split_drv_output(input: &str) -> Result<(&str, &str), DrvOutputParseError> {
 #[derive(Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum DrvOutputParseError {
+    /// The output component is invalid.
+    #[error(transparent)]
+    InvalidOutputName(store_path::Error),
     /// The identifier did not contain the `^` separator.
     #[error("derivation-output identifier has no '^' separator")]
     MissingSeparator,
@@ -137,7 +275,7 @@ pub enum SingleDerivedPath<P = StorePath> {
         /// Path to the producing derivation.
         drv_path: Box<SingleDerivedPath<P>>,
         /// Requested output name.
-        output: String,
+        output: OutputName,
     },
 }
 
@@ -179,14 +317,12 @@ impl SingleDerivedPath<String> {
     ///
     /// This is intended for transport boundaries. Store implementations should
     /// subsequently validate the base with [`SingleDerivedPath::parse_in`].
-    #[must_use]
-    pub fn parse(value: &str) -> Self {
+    pub fn parse(value: &str) -> Result<Self, store_path::Error> {
         parse_string_single(value, '^')
     }
 
-    /// Parse the legacy exclamation-mark-separated form without validation.
-    #[must_use]
-    pub fn parse_legacy(value: &str) -> Self {
+    /// Parse the legacy exclamation-mark-separated form without validating the opaque base.
+    pub fn parse_legacy(value: &str) -> Result<Self, store_path::Error> {
         parse_string_single(value, '!')
     }
 }
@@ -253,7 +389,7 @@ impl<P: Serialize> Serialize for SingleDerivedPath<P> {
 
 /// A derived path that resolves to either one path or a set of outputs.
 ///
-/// An empty `outputs` vector represents Nix's `*` (all outputs).
+/// [`OutputSelection::All`] represents Nix's `*` wildcard.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DerivedPath<P = StorePath> {
     /// A concrete, already resolved path.
@@ -262,8 +398,8 @@ pub enum DerivedPath<P = StorePath> {
     Built {
         /// Path to the producing derivation.
         drv_path: SingleDerivedPath<P>,
-        /// Requested output names; empty means all outputs.
-        outputs: Vec<String>,
+        /// Requested output selection.
+        outputs: OutputSelection,
     },
 }
 
@@ -283,19 +419,7 @@ impl<P: fmt::Display> fmt::Display for DerivedPath<P> {
         match self {
             Self::Opaque(path) => write!(formatter, "{path}"),
             Self::Built { drv_path, outputs } => {
-                write!(formatter, "{drv_path}^")?;
-                if outputs.is_empty() {
-                    formatter.write_str("*")
-                } else {
-                    let outputs = outputs.iter().collect::<BTreeSet<_>>();
-                    for (index, output) in outputs.into_iter().enumerate() {
-                        if index != 0 {
-                            formatter.write_str(",")?;
-                        }
-                        formatter.write_str(output)?;
-                    }
-                    Ok(())
-                }
+                write!(formatter, "{drv_path}^{outputs}")
             }
         }
     }
@@ -311,32 +435,10 @@ impl<P: Serialize> Serialize for DerivedPath<P> {
             Self::Built { drv_path, outputs } => {
                 let mut path = serializer.serialize_struct("DerivedPath", 2)?;
                 path.serialize_field("drvPath", drv_path)?;
-                path.serialize_field("outputs", &JsonOutputs(outputs))?;
+                path.serialize_field("outputs", outputs)?;
                 path.end()
             }
         }
-    }
-}
-
-struct JsonOutputs<'a>(&'a [String]);
-
-impl Serialize for JsonOutputs<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        if self.0.is_empty() {
-            let mut outputs = serializer.serialize_seq(Some(1))?;
-            outputs.serialize_element("*")?;
-            return outputs.end();
-        }
-
-        let canonical = self.0.iter().collect::<BTreeSet<_>>();
-        let mut outputs = serializer.serialize_seq(Some(canonical.len()))?;
-        for output in canonical {
-            outputs.serialize_element(output)?;
-        }
-        outputs.end()
     }
 }
 
@@ -372,16 +474,50 @@ impl FromStr for DerivedPath<StorePath> {
     }
 }
 
-fn parse_string_single(value: &str, separator: char) -> SingleDerivedPath<String> {
-    let mut parts = value.split(separator);
-    let mut path = SingleDerivedPath::Opaque(parts.next().unwrap_or_default().to_owned());
-    for output in parts {
+fn parse_single<'a, P>(
+    base: P,
+    outputs: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Result<SingleDerivedPath<P>, store_path::Error> {
+    let mut path = SingleDerivedPath::Opaque(base);
+    for (depth, output) in outputs.enumerate() {
+        if depth >= limit {
+            return Err(store_path::Error::DerivedPathTooDeep);
+        }
         path = SingleDerivedPath::Built {
             drv_path: Box::new(path),
-            output: output.to_owned(),
+            output: output.parse()?,
         };
     }
-    path
+    Ok(path)
+}
+
+fn parse_string_single(
+    value: &str,
+    separator: char,
+) -> Result<SingleDerivedPath<String>, store_path::Error> {
+    let mut parts = value.split(separator);
+    parse_single(
+        parts.next().unwrap_or_default().to_owned(),
+        parts,
+        crate::MAX_DYNAMIC_INPUT_DEPTH + 1,
+    )
+}
+
+// Only split the basename and output chain. A logical store directory
+// may itself contain either separator.
+fn store_parts<'a>(
+    store_dir: &StoreDir,
+    value: &'a str,
+    separator: char,
+) -> Result<(StorePath, std::str::Split<'a, char>), store_path::Error> {
+    let relative = value
+        .strip_prefix(store_dir.as_str())
+        .ok_or(store_path::Error::NotInStoreDir)?;
+    let mut parts = relative.split(separator);
+    let base_end = store_dir.as_str().len() + parts.next().unwrap_or_default().len();
+    let base = store_dir.parse_path(&value.as_bytes()[..base_end])?;
+    Ok((base, parts))
 }
 
 fn parse_store_single(
@@ -389,16 +525,9 @@ fn parse_store_single(
     value: &str,
     separator: char,
 ) -> Result<SingleDerivedPath<StorePath>, store_path::Error> {
-    let mut parts = value.split(separator);
-    let base = parts.next().unwrap_or_default();
-    let mut path = SingleDerivedPath::Opaque(store_dir.parse_path(base.as_bytes())?);
-    for output in parts {
-        path = SingleDerivedPath::Built {
-            drv_path: Box::new(path),
-            output: output.to_owned(),
-        };
-    }
-    Ok(path)
+    let (base, parts) = store_parts(store_dir, value, separator)?;
+    // A single path may have one final output after all its generated edges.
+    parse_single(base, parts, crate::MAX_DYNAMIC_INPUT_DEPTH + 1)
 }
 
 fn parse_store_derived(
@@ -406,29 +535,14 @@ fn parse_store_derived(
     value: &str,
     separator: char,
 ) -> Result<DerivedPath<StorePath>, store_path::Error> {
-    let Some((drv_path, outputs)) = value.rsplit_once(separator) else {
-        return Ok(DerivedPath::Opaque(store_dir.parse_path(value.as_bytes())?));
+    let (base, mut parts) = store_parts(store_dir, value, separator)?;
+    let Some(outputs) = parts.next_back() else {
+        return Ok(DerivedPath::Opaque(base));
     };
     Ok(DerivedPath::Built {
-        drv_path: parse_store_single(store_dir, drv_path, separator)?,
-        outputs: parse_outputs(outputs)?,
+        drv_path: parse_single(base, parts, crate::MAX_DYNAMIC_INPUT_DEPTH)?,
+        outputs: outputs.parse()?,
     })
-}
-
-fn parse_outputs(value: &str) -> Result<Vec<String>, store_path::Error> {
-    if value == "*" {
-        return Ok(Vec::new());
-    }
-    value
-        .split(',')
-        .map(|name| {
-            store_path::validate_name(name)
-                .map_err(|_| store_path::Error::InvalidOutputName(name.to_owned()))?;
-            Ok(name.to_owned())
-        })
-        .collect::<Result<BTreeSet<_>, _>>()
-        .map(BTreeSet::into_iter)
-        .map(Iterator::collect)
 }
 
 fn render_single(
@@ -451,17 +565,8 @@ fn render_derived(value: &DerivedPath<StorePath>, store_dir: &StoreDir, separato
         DerivedPath::Built { drv_path, outputs } => {
             let mut rendered = render_single(drv_path, store_dir, separator);
             rendered.push(separator);
-            if outputs.is_empty() {
-                rendered.push('*');
-            } else {
-                let outputs = outputs.iter().collect::<BTreeSet<_>>();
-                for (index, output) in outputs.into_iter().enumerate() {
-                    if index != 0 {
-                        rendered.push(',');
-                    }
-                    rendered.push_str(output);
-                }
-            }
+            use std::fmt::Write as _;
+            write!(rendered, "{outputs}").expect("writing to a String cannot fail");
             rendered
         }
     }

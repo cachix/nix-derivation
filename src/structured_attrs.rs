@@ -1,12 +1,14 @@
 //! Validated structured attributes and builder-file materialization.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use memchr::memchr_iter;
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use crate::rewrite::Rewrites;
+use serde::de::{
+    Deserialize, DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor,
+};
 use serde_json::{Map, Number, Value};
 
 use crate::{Error, StoreDir, StorePath, store_path};
@@ -17,8 +19,11 @@ use crate::{Error, StoreDir, StorePath, store_path};
 /// The original JSON bytes are retained for inspection. Parsing validates the
 /// complete value without materializing it; the typed value tree is built and
 /// recursively sorted on first use.
+#[derive(Debug, Clone)]
+pub struct StructuredAttrs(Arc<Inner>);
+
 #[derive(Debug)]
-pub struct StructuredAttrs {
+struct Inner {
     raw: Vec<u8>,
     object: OnceLock<Map<String, Value>>,
     canonical: OnceLock<Vec<u8>>,
@@ -31,18 +36,18 @@ impl StructuredAttrs {
     }
 
     pub(super) fn parse(raw: Vec<u8>) -> Result<Self, Error> {
-        validate_object(&raw)?;
-        Ok(Self {
+        read_object::<false>(&raw)?;
+        Ok(Self(Arc::new(Inner {
             raw,
             object: OnceLock::new(),
             canonical: OnceLock::new(),
-        })
+        })))
     }
 
     /// JSON bytes exactly as they appeared in the parsed derivation.
     #[must_use]
     pub fn raw_json(&self) -> &[u8] {
-        &self.raw
+        &self.0.raw
     }
 
     /// Look up a top-level structured attribute without reparsing the JSON on
@@ -74,35 +79,24 @@ impl StructuredAttrs {
     /// Canonical compact JSON with recursively sorted object keys.
     #[must_use]
     pub fn canonical_json(&self) -> &[u8] {
-        self.canonical
+        self.0
+            .canonical
             .get_or_init(|| canonical_object(self.object()))
     }
 
-    fn object(&self) -> &Map<String, Value> {
-        self.object.get_or_init(|| parse_object(&self.raw))
+    pub(crate) fn object(&self) -> &Map<String, Value> {
+        self.0.object.get_or_init(|| {
+            read_object::<true>(self.raw_json())
+                .expect("validated by the same JSON visitor during construction")
+        })
     }
-}
 
-impl Clone for StructuredAttrs {
-    fn clone(&self) -> Self {
-        let cloned = Self {
-            raw: self.raw.clone(),
-            object: OnceLock::new(),
-            canonical: OnceLock::new(),
-        };
-        if let Some(object) = self.object.get() {
-            cloned
-                .object
-                .set(object.clone())
-                .expect("new OnceLock is empty");
-        }
-        if let Some(canonical) = self.canonical.get() {
-            cloned
-                .canonical
-                .set(canonical.clone())
-                .expect("new OnceLock is empty");
-        }
-        cloned
+    pub(crate) fn rewritten(&self, replacements: &Rewrites) -> Result<Self, Error> {
+        // Rewrite decoded strings, including keys, before JSON escaping. A
+        // custom store directory may contain quotes or backslashes.
+        let mut bytes = Vec::with_capacity(self.raw_json().len());
+        write_json_object(self.object(), Some(replacements), &mut bytes);
+        Self::parse(bytes)
     }
 }
 
@@ -177,7 +171,7 @@ pub(super) fn files(
         ));
     }
 
-    let replacements = OutputReplacements::new(store_dir, output_paths);
+    let replacements = OutputReplacements::new(store_dir, output_paths)?;
     let mut json = Vec::new();
     write_attrs_json(object, &replacements, &mut json);
     Ok(StructuredAttrsFiles {
@@ -195,208 +189,166 @@ fn requested_reference_graphs(object: &Map<String, Value>) -> Vec<&str> {
     }
 }
 
-struct OutputReplacement<'a> {
-    name: &'a str,
-    path: String,
-}
-
 struct OutputReplacements<'a> {
-    entries: Vec<OutputReplacement<'a>>,
-    placeholders: HashMap<String, usize>,
-    placeholder_len: usize,
+    entries: Vec<(&'a str, String)>,
+    paths: Rewrites,
 }
 
 impl<'a> OutputReplacements<'a> {
-    fn new(store_dir: &StoreDir, output_paths: &'a BTreeMap<String, StorePath>) -> Self {
-        let entries: Vec<_> = output_paths
+    fn new(
+        store_dir: &StoreDir,
+        output_paths: &'a BTreeMap<String, StorePath>,
+    ) -> Result<Self, Error> {
+        let mut paths = Rewrites::default();
+        let mut entries = Vec::with_capacity(output_paths.len());
+        for (name, path) in output_paths {
+            let placeholder = store_path::hash_placeholder(name);
+            paths.insert(placeholder.clone(), path.to_absolute_path_in(store_dir))?;
+            entries.push((name.as_str(), placeholder));
+        }
+        Ok(Self { entries, paths })
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
             .iter()
-            .map(|(name, path)| OutputReplacement {
-                name,
-                path: path.to_absolute_path_in(store_dir),
-            })
-            .collect();
-        let mut placeholders = HashMap::with_capacity(entries.len());
-        for (index, replacement) in entries.iter().enumerate() {
-            placeholders
-                .entry(store_path::hash_placeholder(replacement.name))
-                .or_insert(index);
-        }
-        let placeholder_len = placeholders.keys().next().map_or(0, String::len);
-        debug_assert!(
-            placeholders
-                .keys()
-                .all(|placeholder| placeholder.len() == placeholder_len)
-        );
-        Self {
-            entries,
-            placeholders,
-            placeholder_len,
-        }
-    }
-
-    fn rewrite<'value>(&self, value: &'value str) -> Cow<'value, str> {
-        let mut cursor = 0;
-        let mut rewritten = None;
-
-        for position in memchr_iter(b'/', value.as_bytes()) {
-            if position < cursor {
-                continue;
-            }
-            let end = position + self.placeholder_len;
-            let Some(placeholder) = value.get(position..end) else {
-                continue;
-            };
-            let Some(replacement) = self
-                .placeholders
-                .get(placeholder)
-                .map(|index| &self.entries[*index])
-            else {
-                continue;
-            };
-            let output = rewritten.get_or_insert_with(|| String::with_capacity(value.len()));
-            output.push_str(&value[cursor..position]);
-            output.push_str(&replacement.path);
-            cursor = end;
-        }
-
-        match rewritten {
-            Some(mut rewritten) => {
-                rewritten.push_str(&value[cursor..]);
-                Cow::Owned(rewritten)
-            }
-            None => Cow::Borrowed(value),
-        }
+            .map(|(name, key)| (*name, self.paths[key].as_str()))
     }
 }
 
-fn validate_object(encoded: &[u8]) -> Result<(), Error> {
+// serde_json::Value normally interprets certain object keys as private Serde
+// markers (notably when raw_value is enabled). Attribute keys are always data.
+// Use the same visitor for validation and lazy materialization.
+fn read_object<const BUILD: bool>(encoded: &[u8]) -> Result<Map<String, Value>, Error> {
+    use serde::Deserializer as _;
     let mut deserializer = serde_json::Deserializer::from_slice(encoded);
-    ValidateObject
-        .deserialize(&mut deserializer)
-        .and_then(|()| deserializer.end())
-        .map_err(|error| Error::StructuredAttrs(error.to_string()))
-}
-
-struct ValidateObject;
-
-impl<'de> DeserializeSeed<'de> for ValidateObject {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        deserializer.deserialize_map(self)
+    let value = deserializer
+        .deserialize_map(ReadValue::<BUILD>)
+        .and_then(|value| deserializer.end().map(|()| value))
+        .map_err(|error| Error::StructuredAttrs(error.to_string()))?;
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(Error::StructuredAttrs("expected a JSON object".into())),
     }
 }
 
-impl<'de> Visitor<'de> for ValidateObject {
-    type Value = ();
+#[derive(Clone, Copy)]
+struct ReadValue<const BUILD: bool>;
 
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        while map.next_key::<IgnoredAny>()?.is_some() {
-            map.next_value_seed(ValidateValue)?;
-        }
-        Ok(())
-    }
-}
-
-struct ValidateValue;
-
-impl<'de> DeserializeSeed<'de> for ValidateValue {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
+impl<'de, const BUILD: bool> DeserializeSeed<'de> for ReadValue<BUILD> {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for ValidateValue {
-    type Value = ();
+impl<'de, const BUILD: bool> Visitor<'de> for ReadValue<BUILD> {
+    type Value = Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON value")
     }
 
-    fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
-        Ok(())
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(value.into())
+    }
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+    fn visit_f64<E>(self, value: f64) -> Result<Value, E> {
+        Ok(value.into())
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
     }
 
-    fn visit_i64<E>(self, _value: i64) -> Result<Self::Value, E> {
-        Ok(())
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(if BUILD {
+            Value::String(value.to_owned())
+        } else {
+            Value::Null
+        })
     }
 
-    fn visit_u64<E>(self, _value: u64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_f64<E>(self, _value: f64) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_str<E>(self, _value: &str) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_none<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-        Ok(())
-    }
-
-    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        ValidateValue.deserialize(deserializer)
-    }
-
-    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        while sequence.next_element_seed(ValidateValue)?.is_some() {}
-        Ok(())
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        while map.next_key::<IgnoredAny>()?.is_some() {
-            map.next_value_seed(ValidateValue)?;
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(self)? {
+            if BUILD {
+                values.push(value);
+            }
         }
-        Ok(())
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut values = Map::new();
+        while let Some(key) = map.next_key_seed(ReadKey::<BUILD>)? {
+            let Key::Member(name) = key else {
+                // A downstream crate can enable serde_json/arbitrary_precision.
+                // Apply the same finite f64 conversion as the ordinary parser.
+                let raw: String = map.next_value()?;
+                let number = raw
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(Number::from_f64)
+                    .ok_or_else(|| A::Error::custom("number out of range"))?;
+                return Ok(Value::Number(number));
+            };
+            let value = map.next_value_seed(self)?;
+            if BUILD {
+                values.insert(name, value);
+            }
+        }
+        if BUILD {
+            values.sort_keys();
+        }
+        Ok(Value::Object(values))
     }
 }
 
-fn parse_object(encoded: &[u8]) -> Map<String, Value> {
-    match serde_json::from_slice::<Value>(encoded)
-        .expect("structured attributes were validated during construction")
-    {
-        Value::Object(object) => sort_object(object),
-        _ => unreachable!("structured attributes were validated as an object"),
+// With arbitrary_precision, serde_json delivers a decimal as a synthetic
+// one-entry map. A real JSON key goes through the newtype visitor even when
+// its spelling happens to match the synthetic key.
+enum Key {
+    Member(String),
+    Number,
+}
+
+struct ReadKey<const BUILD: bool>;
+
+impl<'de, const BUILD: bool> DeserializeSeed<'de> for ReadKey<BUILD> {
+    type Value = Key;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Key, D::Error> {
+        de.deserialize_newtype_struct("AttributeKey", self)
     }
 }
 
-fn sort_object(mut object: Map<String, Value>) -> Map<String, Value> {
-    for value in object.values_mut() {
-        sort_value(value);
+impl<'de, const BUILD: bool> Visitor<'de> for ReadKey<BUILD> {
+    type Value = Key;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object key")
     }
-    object.sort_keys();
-    object
+
+    fn visit_newtype_struct<D: serde::Deserializer<'de>>(self, de: D) -> Result<Key, D::Error> {
+        if BUILD {
+            String::deserialize(de).map(Key::Member)
+        } else {
+            IgnoredAny::deserialize(de)?;
+            Ok(Key::Member(String::new()))
+        }
+    }
+
+    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<Key, E> {
+        match key {
+            "$serde_json::private::Number" => Ok(Key::Number),
+            _ => Err(E::custom("unexpected synthetic JSON key")),
+        }
+    }
 }
 
 fn sort_value(value: &mut Value) {
@@ -435,7 +387,7 @@ fn write_attrs_json(
         if key == "outputs" {
             continue;
         }
-        write_json_entry(key, value, Some(replacements), &mut first, output);
+        write_json_entry(key, value, Some(&replacements.paths), &mut first, output);
     }
     if !wrote_outputs {
         write_outputs_json(replacements, &mut first, output);
@@ -451,13 +403,13 @@ fn write_outputs_json(
     write_json_separator(first, output);
     write_json_string("outputs", None, output);
     output.extend_from_slice(b":{");
-    for (index, replacement) in replacements.entries.iter().enumerate() {
+    for (index, (name, path)) in replacements.iter().enumerate() {
         if index != 0 {
             output.push(b',');
         }
-        write_json_string(replacement.name, None, output);
+        write_json_string(name, None, output);
         output.push(b':');
-        write_json_string(&replacement.path, None, output);
+        write_json_string(path, None, output);
     }
     output.push(b'}');
 }
@@ -465,7 +417,7 @@ fn write_outputs_json(
 fn write_json_entry(
     key: &str,
     value: &Value,
-    replacements: Option<&OutputReplacements<'_>>,
+    replacements: Option<&Rewrites>,
     first: &mut bool,
     output: &mut Vec<u8>,
 ) {
@@ -483,11 +435,7 @@ fn write_json_separator(first: &mut bool, output: &mut Vec<u8>) {
     }
 }
 
-fn write_json_value(
-    value: &Value,
-    replacements: Option<&OutputReplacements<'_>>,
-    output: &mut Vec<u8>,
-) {
+fn write_json_value(value: &Value, replacements: Option<&Rewrites>, output: &mut Vec<u8>) {
     match value {
         Value::Null => output.extend_from_slice(b"null"),
         Value::Bool(true) => output.extend_from_slice(b"true"),
@@ -510,7 +458,7 @@ fn write_json_value(
 
 fn write_json_object(
     values: &Map<String, Value>,
-    replacements: Option<&OutputReplacements<'_>>,
+    replacements: Option<&Rewrites>,
     output: &mut Vec<u8>,
 ) {
     // StructuredAttrs recursively sorts every materialized object, so
@@ -524,11 +472,7 @@ fn write_json_object(
     output.push(b'}');
 }
 
-fn write_json_string(
-    value: &str,
-    replacements: Option<&OutputReplacements<'_>>,
-    output: &mut Vec<u8>,
-) {
+fn write_json_string(value: &str, replacements: Option<&Rewrites>, output: &mut Vec<u8>) {
     let value = replacements.map_or_else(|| Cow::Borrowed(value), |items| items.rewrite(value));
     serde_json::to_writer(output, value.as_ref())
         .expect("serializing a parsed JSON string cannot fail");
@@ -630,7 +574,7 @@ fn write_attrs_shell(object: &Map<String, Value>, replacements: &OutputReplaceme
         if key == "outputs" {
             continue;
         }
-        write_shell_entry(key, value, replacements, &mut shell);
+        write_shell_entry(key, value, &replacements.paths, &mut shell);
     }
     if !wrote_outputs {
         write_outputs_shell(replacements, &mut shell);
@@ -640,22 +584,17 @@ fn write_attrs_shell(object: &Map<String, Value>, replacements: &OutputReplaceme
 
 fn write_outputs_shell(replacements: &OutputReplacements<'_>, shell: &mut String) {
     shell.push_str("declare -A outputs=(");
-    for replacement in &replacements.entries {
+    for (name, path) in replacements.iter() {
         shell.push('[');
-        write_shell_quote(replacement.name, None, shell);
+        write_shell_quote(name, None, shell);
         shell.push_str("]=");
-        write_shell_quote(&replacement.path, None, shell);
+        write_shell_quote(path, None, shell);
         shell.push(' ');
     }
     shell.push_str(")\n");
 }
 
-fn write_shell_entry(
-    key: &str,
-    value: &Value,
-    replacements: &OutputReplacements<'_>,
-    shell: &mut String,
-) {
+fn write_shell_entry(key: &str, value: &Value, replacements: &Rewrites, shell: &mut String) {
     if !is_shell_variable(key) {
         return;
     }
@@ -703,7 +642,7 @@ fn is_simple(value: &Value) -> bool {
     }
 }
 
-fn write_simple(value: &Value, replacements: &OutputReplacements<'_>, output: &mut String) {
+fn write_simple(value: &Value, replacements: &Rewrites, output: &mut String) {
     match value {
         Value::Null => output.push_str("''"),
         Value::Bool(true) => output.push('1'),
@@ -739,11 +678,7 @@ fn integral_number(number: &Number) -> Option<IntegralNumber> {
     }
 }
 
-fn write_shell_quote(
-    value: &str,
-    replacements: Option<&OutputReplacements<'_>>,
-    output: &mut String,
-) {
+fn write_shell_quote(value: &str, replacements: Option<&Rewrites>, output: &mut String) {
     let value = replacements.map_or_else(|| Cow::Borrowed(value), |items| items.rewrite(value));
     output.push('\'');
     for character in value.chars() {

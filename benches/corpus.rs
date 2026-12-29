@@ -109,6 +109,21 @@ fn main() {
         report(&format!("serialize (warm) {}", fixture.label), size, || {
             black_box(derivation.to_aterm_bytes());
         });
+        if derivation.structured_attrs().is_some() {
+            let json = derivation.to_json_bytes().unwrap();
+            assert_eq!(Derivation::from_json_bytes(&json).unwrap(), derivation);
+            report("parse structured JSON", json.len(), || {
+                black_box(Derivation::from_json_bytes(black_box(&json)).unwrap());
+            });
+            report("write structured JSON", json.len(), || {
+                black_box(derivation.to_json_bytes().unwrap());
+            });
+        }
+        if !derivation.input_sources().is_empty() {
+            report(&format!("drv path {}", fixture.label), size, || {
+                black_box(derivation.drv_path().unwrap());
+            });
+        }
         if fixture.hashable {
             report(&format!("modulo hash {}", fixture.label), size, || {
                 if derivation.is_fixed_output().unwrap() {
@@ -123,4 +138,61 @@ fn main() {
             });
         }
     }
+    benchmark_inputs();
+}
+
+// Source paths exercise a different code path from input derivation identities.
+fn benchmark_inputs() {
+    use nix_derivation::{DerivationBuilder, InputDerivation, StorePath, store_path};
+
+    let recipe = || {
+        DerivationBuilder::new("bench-parent", "x86_64-linux", "/bin/sh")
+            .input_addressed_output("out")
+    };
+    let mut regular = recipe();
+    let mut dynamic = recipe().environment("payload", vec![b'x'; 64 * 1024]);
+    let mut leaves = Vec::new();
+    for i in 0..128 {
+        let base = StorePath::from_parts([i; 20], "producer.drv").unwrap();
+        regular = regular.input_derivation(base.clone(), InputDerivation::new(["out", "dev"]));
+        let placeholder = store_path::downstream_placeholder(&base, ["generated", "out"]).unwrap();
+        let tree = InputDerivation::default()
+            .with_dynamic_output("generated", InputDerivation::new(["out"]))
+            .unwrap();
+        dynamic = dynamic.input_derivation(base, tree).argument(placeholder);
+        leaves.push(StorePath::from_parts([i; 20], "leaf").unwrap());
+    }
+    let identity = |path: &StorePath| [path.digest()[0]; 32];
+    let regular = regular.build_with_input_hashes(identity).unwrap();
+    regular.validate_with_input_hashes(identity).unwrap();
+    report(
+        "modulo hash 128 input derivations",
+        regular.to_aterm_bytes().len(),
+        || {
+            black_box(regular.hash_output_path_modulo(identity).unwrap());
+        },
+    );
+
+    let dynamic = dynamic.build().unwrap();
+    let resolve = || {
+        dynamic
+            .clone()
+            .try_resolve_dynamic_inputs(|path| {
+                Ok::<_, std::convert::Infallible>(
+                    leaves[usize::from(path.base().digest()[0])].clone(),
+                )
+            })
+            .unwrap()
+    };
+    let checked = resolve();
+    assert_eq!(checked.input_sources().len(), leaves.len());
+    assert!(checked.input_derivations().is_empty());
+    assert_eq!(checked.arguments()[0], leaves[0].to_absolute_path());
+    report(
+        "clone + resolve 128 dynamic inputs",
+        dynamic.to_aterm_bytes().len(),
+        || {
+            black_box(resolve());
+        },
+    );
 }
