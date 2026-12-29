@@ -362,7 +362,9 @@ impl NixHasher {
     #[must_use]
     pub fn finalize(self) -> NixHash {
         match self.inner {
-            HasherInner::Blake3(hasher) => NixHash::Blake3(*hasher.finalize().as_bytes()),
+            HasherInner::Blake3(hasher) => {
+                NixHash::Blake3(*blake3::Hasher::finalize(&hasher).as_bytes())
+            }
             HasherInner::Md5(hasher) => NixHash::Md5(hasher.finalize().into()),
             HasherInner::Sha1(hasher) => NixHash::Sha1(hasher.finalize().into()),
             HasherInner::Sha256(hasher) => NixHash::Sha256(hasher.finalize().into()),
