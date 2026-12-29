@@ -24,6 +24,32 @@ pub enum HashAlgorithm {
 }
 
 impl HashAlgorithm {
+    pub(crate) const fn digest_len(self) -> usize {
+        match self {
+            Self::Blake3 | Self::Sha256 => 32,
+            Self::Md5 => 16,
+            Self::Sha1 => 20,
+            Self::Sha512 => 64,
+        }
+    }
+
+    // The longest supported digest is SHA-512.
+    pub(crate) fn decode_hex<'a>(
+        self,
+        encoded: &[u8],
+        buffer: &'a mut [u8; 64],
+    ) -> Option<&'a [u8]> {
+        let digest = &mut buffer[..self.digest_len()];
+        let (pairs, remainder) = encoded.as_chunks::<2>();
+        if !remainder.is_empty() || pairs.len() != digest.len() {
+            return None;
+        }
+        for (byte, &[high, low]) in digest.iter_mut().zip(pairs) {
+            *byte = hex_digit(high)? << 4 | hex_digit(low)?;
+        }
+        Some(digest)
+    }
+
     /// Return Nix's canonical lowercase algorithm name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -278,16 +304,22 @@ impl NixHash {
         let (algo, encoded) = input
             .split_once(':')
             .ok_or_else(|| Error::Unparseable(input.to_owned()))?;
-        let expected = digest_len(algo)?;
-        let digest = if encoded.len() == expected * 2 {
-            decode_hex(encoded).ok_or_else(|| Error::Unparseable(input.to_owned()))?
-        } else if encoded.len() == crate::nixbase32::encoded_len(expected) {
+        let algorithm = algo.parse::<HashAlgorithm>()?;
+        let expected = algorithm.digest_len();
+        if encoded.len() == expected * 2 {
+            let mut buffer = [0; 64];
+            let digest = algorithm
+                .decode_hex(encoded.as_bytes(), &mut buffer)
+                .ok_or_else(|| Error::Unparseable(input.to_owned()))?;
+            return Self::from_algorithm_and_digest(algorithm, digest);
+        }
+        let digest = if encoded.len() == crate::nixbase32::encoded_len(expected) {
             crate::nixbase32::decode(encoded.as_bytes())
                 .map_err(|_| Error::Unparseable(input.to_owned()))?
         } else {
             decode_base64(encoded).ok_or_else(|| Error::Unparseable(input.to_owned()))?
         };
-        Self::from_algorithm_and_digest(algo.parse()?, &digest)
+        Self::from_algorithm_and_digest(algorithm, &digest)
     }
 
     /// Parse an SRI `algo-base64` hash without accepting legacy Nix encodings.
@@ -295,11 +327,11 @@ impl NixHash {
         let (algo, encoded) = input
             .split_once('-')
             .ok_or_else(|| Error::Unparseable(input.to_owned()))?;
-        let expected = digest_len(algo)?;
+        let algorithm = algo.parse::<HashAlgorithm>()?;
         let digest = decode_base64(encoded)
-            .filter(|digest| digest.len() == expected)
+            .filter(|digest| digest.len() == algorithm.digest_len())
             .ok_or_else(|| Error::Unparseable(input.to_owned()))?;
-        Self::from_algorithm_and_digest(algo.parse()?, &digest)
+        Self::from_algorithm_and_digest(algorithm, &digest)
     }
 }
 
@@ -408,16 +440,6 @@ pub fn hash_bytes(algorithm: HashAlgorithm, bytes: &[u8]) -> NixHash {
     hasher.finalize()
 }
 
-fn digest_len(algo: &str) -> Result<usize, Error> {
-    match algo.parse()? {
-        HashAlgorithm::Blake3 => Ok(32),
-        HashAlgorithm::Md5 => Ok(16),
-        HashAlgorithm::Sha1 => Ok(20),
-        HashAlgorithm::Sha256 => Ok(32),
-        HashAlgorithm::Sha512 => Ok(64),
-    }
-}
-
 fn decode_base64(encoded: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -435,17 +457,6 @@ pub(crate) fn digest_hex<'a>(bytes: &[u8], buffer: &'a mut [u8; 128]) -> &'a str
         pair[1] = HEX[(byte & 0xf) as usize];
     }
     std::str::from_utf8(out).expect("hexadecimal digits are ASCII")
-}
-
-fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
-    if encoded.len() & 1 != 0 {
-        return None;
-    }
-    encoded
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Some(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?))
-        .collect()
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {

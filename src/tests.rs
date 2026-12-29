@@ -81,6 +81,82 @@ fn parses_and_round_trips_every_modern_output_variant() {
 }
 
 #[test]
+fn fixed_output_checks_the_generated_name_and_recomputes_the_path() {
+    let bytes = aterm(
+        &format!(r#"("dev","{PATH}","sha512","{}")"#, "aB".repeat(64)),
+        "",
+    );
+    let drv = Derivation::from_aterm_bytes(&bytes, "renamed").unwrap();
+    let ca = CAHash::Flat(NixHash::Sha512(Box::new([0xab; 64])));
+    let path = store_path::build_ca_path("renamed-dev", &ca, [], false).unwrap();
+    assert_eq!(
+        drv.to_aterm_bytes(),
+        aterm(
+            &format!(r#"("dev","{path}","sha512","{}")"#, "ab".repeat(64)),
+            ""
+        )
+    );
+
+    // The suffix can make an otherwise valid derivation name too long.
+    let long = "x".repeat(store_path::MAX_NAME_LEN);
+    assert!(matches!(
+        Derivation::from_aterm_bytes(&bytes, &long),
+        Err(Error::InvalidStorePath(store_path::Error::InvalidName(_)))
+    ));
+}
+
+#[test]
+fn fixed_output_still_validates_the_discarded_path() {
+    for path in [
+        "/other/store/00000000000000000000000000000000-x",
+        "/nix/store/0000000000000000000000000000000e-x",
+        "/nix/store/00000000000000000000000000000000-bad/name",
+    ] {
+        let bytes = aterm(
+            &format!(r#"("out","{path}","sha256","{}")"#, "00".repeat(32)),
+            "",
+        );
+        assert!(matches!(
+            Derivation::from_aterm_bytes(&bytes, "ok"),
+            Err(Error::InvalidStorePath(_))
+        ));
+    }
+}
+
+#[test]
+fn fixed_output_distinguishes_malformed_hex_from_wrong_digest_length() {
+    let parse = |hex: &str| {
+        let bytes = aterm(&format!(r#"("out","{PATH}","r:sha256","{hex}")"#), "");
+        Derivation::from_aterm_bytes(&bytes, "example")
+    };
+    for len in [1, 31, 33, 65] {
+        assert!(matches!(
+            parse(&"ab".repeat(len)),
+            Err(Error::InvalidHash(crate::hash::Error::WrongLength {
+                algo: HashAlgorithm::Sha256, expected: 32, got,
+            })) if got == len
+        ));
+    }
+    for hex in ["f", "gg", &"xx".repeat(32), &"xx".repeat(65)] {
+        assert!(matches!(parse(hex), Err(Error::Parse { .. })));
+    }
+}
+
+#[test]
+fn fixed_output_rejects_an_invalid_method_and_algorithm_pair_during_parsing() {
+    let bytes = aterm(
+        &format!(r#"("out","{PATH}","git:md5","{}")"#, "ab".repeat(16)),
+        "",
+    );
+    assert!(matches!(
+        Derivation::from_aterm_bytes(&bytes, "example"),
+        Err(Error::InvalidHash(
+            crate::hash::Error::InvalidGitHashAlgorithm(HashAlgorithm::Md5)
+        ))
+    ));
+}
+
+#[test]
 fn fixed_git_outputs_round_trip_and_hash() {
     let ca = CAHash::Git(NixHash::Sha1([0; 20]));
     let path = store_path::build_ca_path("git-fixed", &ca, std::iter::empty::<&StorePath>(), false)
@@ -623,6 +699,18 @@ fn parser_matches_nix_duplicate_insertion_semantics() {
     );
     assert_eq!(derivation.environment["k"], b"last");
     assert_eq!(derivation.input_sources.len(), 1);
+}
+
+#[test]
+fn only_the_last_structured_attributes_binding_is_parsed() {
+    let bytes = aterm(
+        r#"("out","","","")"#,
+        r#"("__json","invalid"),("x","y"),("__json","{}")"#,
+    );
+    let derivation = Derivation::from_aterm_bytes(&bytes, "example").unwrap();
+    assert_eq!(derivation.structured_attrs().unwrap().raw_json(), b"{}");
+    assert!(!derivation.environment().contains_key("__json"));
+    assert_eq!(derivation.environment()["x"], b"y");
 }
 
 #[test]

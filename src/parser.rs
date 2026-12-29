@@ -28,9 +28,11 @@ pub(super) fn parse(bytes: &[u8], name: &str, store_dir: StoreDir) -> Result<Der
 
     // Nix uses std::map::emplace here: the first duplicate output wins.
     let mut outputs = BTreeMap::new();
-    for (output_name, output) in parser.list(|p| p.output())? {
+    parser.for_each_in_list(|p| {
+        let (output_name, output) = p.output()?;
         outputs.entry(output_name).or_insert(output);
-    }
+        Ok(())
+    })?;
     parser.expect(b",")?;
     let input_derivations = parser.map(|p| {
         let path = p.store_path("input derivation path")?;
@@ -101,12 +103,18 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline]
     fn expect(&mut self, expected: &[u8]) -> Result<(), Error> {
         if self.consume(expected) {
             Ok(())
         } else {
-            self.fail(format!("expected {:?}", String::from_utf8_lossy(expected)))
+            self.fail_expected(expected)
         }
+    }
+
+    #[cold]
+    fn fail_expected(&self, expected: &[u8]) -> Result<(), Error> {
+        self.fail(format!("expected {:?}", String::from_utf8_lossy(expected)))
     }
 
     fn consume(&mut self, expected: &[u8]) -> bool {
@@ -126,51 +134,59 @@ impl<'a> Parser<'a> {
         Ok(self.bytes_cow()?.into_owned())
     }
 
+    // Keep the unescaped case in the caller so it can elide the temporary Cow.
+    #[inline(always)]
     fn bytes_cow(&mut self) -> Result<Cow<'a, [u8]>, Error> {
         self.expect(b"\"")?;
-        let start = self.pos;
-        let mut cursor = self.pos;
-        let mut escaped = false;
-        loop {
-            let Some(relative) = memchr2(b'"', b'\\', &self.bytes[cursor..]) else {
+        let bytes = &self.bytes[self.pos..];
+        let Some(end) = memchr2(b'"', b'\\', bytes) else {
+            return self.fail("unterminated string");
+        };
+        if bytes[end] == b'"' {
+            self.pos += end + 1;
+            return Ok(Cow::Borrowed(&bytes[..end]));
+        }
+        self.escaped_bytes(end).map(Cow::Owned)
+    }
+
+    fn escaped_bytes(&mut self, first_escape: usize) -> Result<Vec<u8>, Error> {
+        // Find the closing quote before allocating, even for long JSON strings.
+        let bytes = &self.bytes[self.pos..];
+        let mut end = first_escape;
+        while bytes[end] == b'\\' {
+            end += 2;
+            let Some(rest) = bytes.get(end..) else {
+                return self.fail("unterminated escape in string");
+            };
+            let Some(relative) = memchr2(b'"', b'\\', rest) else {
                 return self.fail("unterminated string");
             };
-            cursor += relative;
-            if self.bytes[cursor] == b'"' {
-                let content = &self.bytes[start..cursor];
-                self.pos = cursor + 1;
-                if !escaped {
-                    return Ok(Cow::Borrowed(content));
-                }
-                let mut decoded = Vec::with_capacity(content.len());
-                let mut index = 0;
-                while let Some(relative) = memchr(b'\\', &content[index..]) {
-                    let escape = index + relative;
-                    decoded.extend_from_slice(&content[index..escape]);
-                    let Some(&value) = content.get(escape + 1) else {
-                        return self.fail("unterminated escape in string");
-                    };
-                    decoded.push(match value {
-                        b'n' => b'\n',
-                        b'r' => b'\r',
-                        b't' => b'\t',
-                        // Nix accepts every other escaped byte as itself,
-                        // including quote and backslash.
-                        other => other,
-                    });
-                    index = escape + 2;
-                }
-                decoded.extend_from_slice(&content[index..]);
-                return Ok(Cow::Owned(decoded));
-            }
-            escaped = true;
-            cursor += 2;
-            if cursor > self.bytes.len() {
-                return self.fail("unterminated escape in string");
-            }
+            end += relative;
+        }
+        self.pos += end + 1;
+        let content = &bytes[..end];
+        let mut decoded = Vec::with_capacity(content.len());
+        let mut start = 0;
+        let mut escape = first_escape;
+        loop {
+            decoded.extend_from_slice(&content[start..escape]);
+            decoded.push(match content[escape + 1] {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                // Nix accepts every other escaped byte as itself.
+                other => other,
+            });
+            start = escape + 2;
+            let Some(relative) = memchr(b'\\', &content[start..]) else {
+                decoded.extend_from_slice(&content[start..]);
+                return Ok(decoded);
+            };
+            escape = start + relative;
         }
     }
 
+    #[inline]
     fn string(&mut self, field: &'static str) -> Result<String, Error> {
         match self.bytes_cow()? {
             Cow::Borrowed(bytes) => std::str::from_utf8(bytes)
@@ -184,15 +200,26 @@ impl<'a> Parser<'a> {
         &mut self,
         mut element: impl FnMut(&mut Self) -> Result<T, Error>,
     ) -> Result<Vec<T>, Error> {
-        self.expect(b"[")?;
         let mut values = Vec::new();
+        self.for_each_in_list(|p| {
+            values.push(element(p)?);
+            Ok(())
+        })?;
+        Ok(values)
+    }
+
+    fn for_each_in_list(
+        &mut self,
+        mut element: impl FnMut(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.expect(b"[")?;
         if self.consume(b"]") {
-            return Ok(values);
+            return Ok(());
         }
         loop {
-            values.push(element(self)?);
+            element(self)?;
             if self.consume(b"]") {
-                return Ok(values);
+                return Ok(());
             }
             self.expect(b",")?;
         }
@@ -202,11 +229,16 @@ impl<'a> Parser<'a> {
         &mut self,
         mut entry: impl FnMut(&mut Self) -> Result<(K, V), Error>,
     ) -> Result<BTreeMap<K, V>, Error> {
-        let entries = self.list(|p| {
+        if self.consume(b"[]") {
+            return Ok(BTreeMap::new());
+        }
+        // Most environment maps have several entries. Keep bulk construction
+        // for large sorted maps, where inserting each key separately is costly.
+        let mut entries = Vec::with_capacity(8);
+        self.for_each_in_list(|p| {
             p.expect(b"(")?;
-            let entry = entry(p)?;
-            p.expect(b")")?;
-            Ok(entry)
+            entries.push(entry(p)?);
+            p.expect(b")")
         })?;
         // Nix uses insert-or-assign for input derivations and environment
         // entries. Canonical ATerms never contain duplicates, but matching the
@@ -317,7 +349,7 @@ impl<'a> Parser<'a> {
                 // Nix validates but does not retain the serialized fixed path;
                 // canonical serialization recomputes it from the content
                 // address and the out-of-band derivation name.
-                self.store_dir.parse_path(&path)?;
+                self.store_dir.validate_path(&path)?;
                 let ca = fixed_content_address(method, hash_algorithm, &hash)?;
                 Output::Fixed { ca }
             }
@@ -331,33 +363,30 @@ fn fixed_content_address(
     algorithm: HashAlgorithm,
     encoded: &[u8],
 ) -> Result<CAHash, Error> {
-    let encoded = std::str::from_utf8(encoded).map_err(|_| Error::Parse {
-        offset: 0,
-        message: "fixed output digest is not ASCII base16".to_owned(),
-    })?;
-    let digest = decode_hex(encoded).ok_or_else(|| Error::Parse {
-        offset: 0,
-        message: "fixed output digest is not valid base16".to_owned(),
-    })?;
-    Ok(CAHash::from_parts(method, algorithm, &digest)?)
+    let mut buffer = [0; 64];
+    let digest = algorithm
+        .decode_hex(encoded, &mut buffer)
+        .ok_or_else(|| invalid_digest(algorithm, encoded))?;
+    Ok(CAHash::from_parts(method, algorithm, digest)?)
 }
 
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    if !value.len().is_multiple_of(2) {
-        return None;
+#[cold]
+fn invalid_digest(algorithm: HashAlgorithm, encoded: &[u8]) -> Error {
+    if encoded.len().is_multiple_of(2) && encoded.iter().all(u8::is_ascii_hexdigit) {
+        return crate::hash::Error::WrongLength {
+            algo: algorithm,
+            expected: algorithm.digest_len(),
+            got: encoded.len() / 2,
+        }
+        .into();
     }
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| Some(hex_digit(pair[0])? << 4 | hex_digit(pair[1])?))
-        .collect()
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+    Error::Parse {
+        offset: 0,
+        message: if std::str::from_utf8(encoded).is_err() {
+            "fixed output digest is not ASCII base16"
+        } else {
+            "fixed output digest is not valid base16"
+        }
+        .to_owned(),
     }
 }

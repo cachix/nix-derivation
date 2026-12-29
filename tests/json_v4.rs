@@ -55,6 +55,16 @@ fn simple_nix_fixture_round_trips() {
 }
 
 #[test]
+fn json_rejects_the_aterm_structured_attributes_key_in_env() {
+    let mut wire: Value = serde_json::from_str(SIMPLE).unwrap();
+    wire["env"]["__json"] = json!("{}");
+    assert!(matches!(
+        Derivation::from_json_bytes(&serde_json::to_vec(&wire).unwrap()),
+        Err(Error::InvalidDerivation(_))
+    ));
+}
+
+#[test]
 fn recursive_dynamic_inputs_round_trip() {
     let encoded = json!({
         "args": [],

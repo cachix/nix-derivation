@@ -185,7 +185,7 @@ fn from_wire(wire: WireDerivation, store_dir: StoreDir) -> Result<Derivation, Er
         .map(|value| StructuredAttrs::from_json_bytes(value.get().as_bytes()))
         .transpose()?;
 
-    Derivation {
+    let derivation = Derivation {
         store_dir,
         name: wire.name,
         outputs,
@@ -202,7 +202,14 @@ fn from_wire(wire: WireDerivation, store_dir: StoreDir) -> Result<Derivation, Er
         structured_attrs,
         aterm_size_hint,
     }
-    .finish_parse()
+    .finish_parse()?;
+    // ATerm extracts this key during parsing. JSON has a separate field.
+    if derivation.environment.contains_key("__json") {
+        return Err(Error::InvalidDerivation(
+            "use structuredAttrs for __json".into(),
+        ));
+    }
+    Ok(derivation)
 }
 
 fn bytes_size_hint(wire: &WireDerivation) -> usize {

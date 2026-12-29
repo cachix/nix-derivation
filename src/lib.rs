@@ -402,7 +402,7 @@ impl Output {
         match self {
             Self::InputAddressed { path } => Ok(Some(path.clone())),
             Self::Fixed { ca } => {
-                let name = store_path::output_path_name(derivation_name, output_name)?;
+                let name = store_path::output_path_name_cow(derivation_name, output_name)?;
                 Ok(Some(store_dir.build_ca_path(
                     &name,
                     ca,
@@ -1017,13 +1017,10 @@ impl Derivation {
         for (name, output) in &self.outputs {
             check_unescaped_field("output name", name)?;
             if matches!(output, Output::Fixed { .. }) {
-                output.path_in(&self.store_dir, &self.name, name)?;
+                // Both parsers construct validated content addresses. With no
+                // references, only the generated name can make the path invalid.
+                store_path::output_path_name_cow(&self.name, name)?;
             }
-        }
-        if self.environment.contains_key("__json") {
-            return Err(Error::InvalidDerivation(
-                "use structuredAttrs for __json".into(),
-            ));
         }
         Ok(self)
     }
