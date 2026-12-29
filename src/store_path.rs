@@ -1,5 +1,6 @@
 //! Validated Nix store paths and their construction algorithms.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -127,16 +128,24 @@ impl StoreDir {
 
     /// Parse an absolute store path using this logical store directory.
     pub fn parse_path(&self, path: &[u8]) -> Result<StorePath, Error> {
+        StorePath::from_basename(self.basename(path)?)
+    }
+
+    pub(crate) fn validate_path(&self, path: &[u8]) -> Result<(), Error> {
+        StorePath::parse_basename(self.basename(path)?)?;
+        Ok(())
+    }
+
+    fn basename<'a>(&self, path: &'a [u8]) -> Result<&'a [u8], Error> {
         let directory = self.0.as_bytes();
-        let basename = if directory == b"/" {
+        if directory == b"/" {
             path.strip_prefix(b"/".as_slice())
         } else {
             path.strip_prefix(directory)
                 .and_then(|rest| rest.strip_prefix(b"/".as_slice()))
         }
         .filter(|basename| !basename.is_empty())
-        .ok_or(Error::NotInStoreDir)?;
-        StorePath::from_basename(basename)
+        .ok_or(Error::NotInStoreDir)
     }
 
     /// Render a complete absolute path in this logical store directory.
@@ -237,7 +246,7 @@ impl StoreDir {
         drv_name: &str,
     ) -> Result<StorePath, Error> {
         validate_output_name(output_name)?;
-        let name = output_path_name(drv_name, output_name)?;
+        let name = output_path_name_cow(drv_name, output_name)?;
         make_store_path(
             self,
             Sha256::new()
@@ -323,13 +332,22 @@ impl StorePath {
 
     /// Parse `<digest>-<name>` without the store directory.
     pub fn from_basename(basename: &[u8]) -> Result<Self, Error> {
+        let (digest, name) = Self::parse_basename(basename)?;
+        Ok(Self {
+            digest,
+            name: name.to_owned(),
+        })
+    }
+
+    fn parse_basename(basename: &[u8]) -> Result<([u8; DIGEST_LEN], &str), Error> {
         if basename.len() <= DIGEST_CHARS || basename[DIGEST_CHARS] != b'-' {
             return Err(Error::MissingSeparator);
         }
         let digest = nixbase32::decode_fixed(&basename[..DIGEST_CHARS])?;
         let name = std::str::from_utf8(&basename[DIGEST_CHARS + 1..])
             .map_err(|_| Error::InvalidName(String::from_utf8_lossy(basename).into_owned()))?;
-        Self::from_parts(digest, name)
+        validate_name(name)?;
+        Ok((digest, name))
     }
 
     /// Construct a store path from its compressed digest and validated name.
@@ -420,10 +438,17 @@ pub fn build_output_path(
 
 /// Return `drv_name` for `out`, or `<drv_name>-<output_name>` otherwise.
 pub fn output_path_name(drv_name: &str, output_name: &str) -> Result<String, Error> {
+    output_path_name_cow(drv_name, output_name).map(Cow::into_owned)
+}
+
+pub(crate) fn output_path_name_cow<'a>(
+    drv_name: &'a str,
+    output_name: &str,
+) -> Result<Cow<'a, str>, Error> {
     let name = if output_name == "out" {
-        drv_name.to_owned()
+        Cow::Borrowed(drv_name)
     } else {
-        format!("{drv_name}-{output_name}")
+        Cow::Owned(format!("{drv_name}-{output_name}"))
     };
     validate_name(&name)?;
     Ok(name)
@@ -466,12 +491,12 @@ where
         .name()
         .strip_suffix(".drv")
         .ok_or_else(|| Error::NotADerivation { path: base.clone() })?;
-    let output_path_name = output_path_name(drv_name, first)?;
+    let output_path_name = output_path_name_cow(drv_name, first)?;
     let mut digest: [u8; 32] = Sha256::new()
         .chain_update(b"nix-upstream-output:")
         .chain_update(nixbase32::encode_fixed::<DIGEST_CHARS>(base.digest()))
         .chain_update(b":")
-        .chain_update(output_path_name)
+        .chain_update(output_path_name.as_bytes())
         .finalize()
         .into();
 
