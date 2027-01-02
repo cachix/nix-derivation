@@ -135,8 +135,9 @@ Once the builder's output destinations are known, construct
 `OutputRewrites::for_derivation(&drv, &paths)?` with a `BTreeMap<String, StorePath>`
 containing a destination for every output. Include scratch paths for floating
 outputs. When redirecting a known output during a rebuild, keep its store path
-name and change only the hash. Nix replaces that hash wherever it occurs,
-including outside full paths.
+name and change only the hash. Choose a scratch hash that is not itself
+redirected. Nix replaces the original hash wherever it occurs, including
+outside full paths.
 
 - `argument` expands output placeholders and redirects known hashes in one argument.
 - `bindings` consumes an ordinary environment map and yields `BuilderBinding`

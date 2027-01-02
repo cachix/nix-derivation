@@ -514,6 +514,7 @@ impl InputDerivation {
     /// order of [`Self::walk`]. An intermediate output that produces another
     /// derivation appears in the chain, and is only requested separately
     /// when explicitly selected. Invalid names are reported as encountered.
+    /// An invalid dynamic edge yields one error and skips its subtree.
     ///
     /// ```
     /// use nix_derivation::{InputDerivation, StorePath};
@@ -534,7 +535,15 @@ impl InputDerivation {
         let mut chain = Vec::new();
         self.walk().filter_map(move |node| {
             if let Some(edge) = node.dynamic_output() {
-                chain.truncate(node.depth() - 1);
+                let parent_depth = node.depth() - 1;
+                if chain.len() < parent_depth {
+                    // Skip descendants of an edge we already reported as invalid.
+                    return None;
+                }
+                chain.truncate(parent_depth);
+                if let Err(error) = store_path::validate_output_name(edge) {
+                    return Some(Err(error));
+                }
                 chain.push(edge);
             }
             let outputs = node.input().outputs();

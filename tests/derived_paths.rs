@@ -439,6 +439,9 @@ fn input_requests_skip_empty_nodes_and_validate_names() {
     for input in [
         InputDerivation::new(["bad name"]),
         InputDerivation::default()
+            .with_dynamic_output("bad name", InputDerivation::default())
+            .unwrap(),
+        InputDerivation::default()
             .with_dynamic_output("bad name", InputDerivation::new(["out"]))
             .unwrap(),
     ] {
@@ -447,4 +450,26 @@ fn input_requests_skip_empty_nodes_and_validate_names() {
             Err(Error::InvalidOutputName("bad name".into()))
         );
     }
+}
+
+#[test]
+fn input_requests_report_invalid_edges_once_and_resume_at_siblings() {
+    use nix_derivation::{InputDerivation, store_path::Error};
+    let base = path();
+    let mut branch = InputDerivation::default();
+    branch.insert_output_chain(["nested", "out"]).unwrap();
+    let mut input = InputDerivation::default()
+        .with_dynamic_output("bad name", branch)
+        .unwrap();
+    input.insert_output_chain(["good", "dev"]).unwrap();
+    let mut requests = input.requests(&base);
+    assert_eq!(
+        requests.next(),
+        Some(Err(Error::InvalidOutputName("bad name".into())))
+    );
+    assert_eq!(
+        requests.next().unwrap().unwrap().to_string(),
+        format!("{base}^good^dev")
+    );
+    assert!(requests.next().is_none());
 }

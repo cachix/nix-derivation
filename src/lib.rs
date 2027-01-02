@@ -1289,7 +1289,7 @@ impl Derivation {
     /// before exposing `.attrs.json` and `.attrs.sh` to a builder. Callers that
     /// use redirected, floating, deferred, or impure outputs must supply those
     /// concrete paths here. When redirecting a known path, preserve its name
-    /// and change only the hash.
+    /// and choose a hash that is not itself redirected.
     pub fn structured_attrs_files_with_output_paths(
         &self,
         output_paths: &BTreeMap<String, StorePath>,

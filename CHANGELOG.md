@@ -18,8 +18,8 @@ All notable changes to this project are documented in this file.
 ### Changed
 
 - Structured attribute file helpers now reject scratch paths that rename
-  an output with a known store path. Change only the hash part so embedded
-  references and the `outputs` attribute resolve to the same destination.
+  an output with a known store path. Both these helpers and
+  `OutputRewrites::for_derivation` reject chains and cycles of hash redirects.
 
 ## [0.8.1] - 2027-01-02
 

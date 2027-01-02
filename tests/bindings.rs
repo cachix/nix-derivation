@@ -141,6 +141,38 @@ fn redirects_require_matching_outputs_and_store_path_names() {
 }
 
 #[test]
+fn redirects_reject_chains_and_cycles() {
+    let drv = DerivationBuilder::new("pkg", "system", "/builder")
+        .input_addressed_output("out")
+        .input_addressed_output("dev")
+        .structured_attrs(StructuredAttrs::from_json_bytes(b"{}").unwrap())
+        .build()
+        .unwrap();
+    let out = drv.resolved_output("out").unwrap().path.unwrap();
+    let dev = drv.resolved_output("dev").unwrap().path.unwrap();
+    for dev_hash in [[1; 20], *out.digest()] {
+        let paths = BTreeMap::from([
+            (
+                "out".into(),
+                StorePath::from_parts(*dev.digest(), out.name()).unwrap(),
+            ),
+            (
+                "dev".into(),
+                StorePath::from_parts(dev_hash, dev.name()).unwrap(),
+            ),
+        ]);
+        assert!(matches!(
+            OutputRewrites::for_derivation(&drv, &paths),
+            Err(Error::InvalidDerivation(_))
+        ));
+        assert!(matches!(
+            drv.structured_attrs_files_with_output_paths(&paths),
+            Err(Error::StructuredAttrs(_))
+        ));
+    }
+}
+
+#[test]
 fn redirected_fixed_output_hashes_reach_both_structured_files() {
     let drv = DerivationBuilder::new("pkg", "system", "/builder")
         .output("out", OutputSpec::Fixed(CAHash::Text([0; 32])))

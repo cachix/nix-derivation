@@ -73,8 +73,9 @@ impl OutputRewrites {
     /// Expand placeholders and redirect references to known output paths.
     ///
     /// Supply the builder's destination for every output. During a rebuild,
-    /// keep the store path name and change only the hash part. Like Nix, this
-    /// replaces the hash even where it appears outside a full store path.
+    /// keep the store path name and change only the hash part. A scratch hash
+    /// cannot itself be redirected. Like Nix, this replaces the hash even
+    /// where it appears outside a full store path.
     pub fn for_derivation(
         drv: &Derivation,
         output_paths: &BTreeMap<String, StorePath>,
@@ -170,6 +171,15 @@ impl OutputRedirects {
                     nixbase32::encode(scratch.digest()),
                 );
             }
+        }
+        // Placeholders already expand to scratch paths before redirects run.
+        if let Some(hash) = redirects
+            .values()
+            .find(|hash| redirects.contains_key(*hash))
+        {
+            return Err(invalid(format!(
+                "scratch hash {hash} is itself redirected by another output"
+            )));
         }
         Ok(Self(redirects))
     }
