@@ -7,9 +7,6 @@ without installing Nix or linking to its C++ libraries.
 
 ## Quick start
 
-These examples target the upcoming 0.8 release. Until it is published,
-use a local checkout with `nix-derivation = { path = "../nix-derivation" }`.
-
 ```toml
 [dependencies]
 nix-derivation = "0.8"
