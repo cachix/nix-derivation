@@ -131,6 +131,16 @@ impl StoreDir {
         StorePath::from_basename(self.basename(path)?)
     }
 
+    /// Return the store object containing an absolute path, ignoring any subpath.
+    pub(crate) fn parse_path_root(&self, path: &[u8]) -> Result<StorePath, Error> {
+        let relative = self.basename(path)?;
+        let end = relative
+            .iter()
+            .position(|&b| b == b'/')
+            .unwrap_or(relative.len());
+        StorePath::from_basename(&relative[..end])
+    }
+
     pub(crate) fn validate_path(&self, path: &[u8]) -> Result<(), Error> {
         StorePath::parse_basename(self.basename(path)?)?;
         Ok(())

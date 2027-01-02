@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 
 use crate::{
-    CAHash, ContentAddressMethod, Derivation, DerivationOutput, DerivationType, Error,
-    HashAlgorithm, InputDerivation, Output, ResolvedOutput, StoreDir, StorePath, StructuredAttrs,
+    BuilderValue, CAHash, ContentAddressMethod, Derivation, DerivationOutput, DerivationType,
+    Error, HashAlgorithm, InputDerivation, Output, ResolvedOutput, StoreDir, StorePath,
+    StructuredAttrs,
 };
 
 /// One ordinary `exportReferencesGraph` declaration.
@@ -91,7 +92,16 @@ impl OutputSpec {
 #[derive(Debug, Clone)]
 #[must_use = "a derivation builder has no effect until it is built"]
 pub struct DerivationBuilder {
-    inner: Derivation,
+    store_dir: StoreDir,
+    name: String,
+    system: String,
+    builder: BuilderValue<String>,
+    arguments: Vec<BuilderValue<String>>,
+    environment: BTreeMap<String, BuilderValue<Vec<u8>>>,
+    input_derivations: BTreeMap<StorePath, InputDerivation>,
+    input_sources: BTreeSet<StorePath>,
+    structured_attrs: Option<StructuredAttrs>,
+    aterm_size_hint: usize,
     outputs: BTreeMap<String, OutputSpec>,
     // Original generated paths, or an empty binding for a deferred output.
     original_bindings: Vec<(String, Option<StorePath>)>,
@@ -102,7 +112,7 @@ impl DerivationBuilder {
     pub fn new(
         name: impl Into<String>,
         system: impl Into<String>,
-        builder: impl Into<String>,
+        builder: impl Into<BuilderValue<String>>,
     ) -> Self {
         Self::new_in_store(StoreDir::default(), name, system, builder)
     }
@@ -112,28 +122,27 @@ impl DerivationBuilder {
         store_dir: StoreDir,
         name: impl Into<String>,
         system: impl Into<String>,
-        builder: impl Into<String>,
+        builder: impl Into<BuilderValue<String>>,
     ) -> Self {
         Self {
-            inner: Derivation {
-                store_dir,
-                name: name.into(),
-                outputs: BTreeMap::new(),
-                input_derivations: BTreeMap::new(),
-                input_sources: BTreeSet::new(),
-                system: system.into(),
-                builder: builder.into(),
-                arguments: Vec::new(),
-                environment: BTreeMap::new(),
-                structured_attrs: None,
-                aterm_size_hint: 256,
-            },
+            store_dir,
+            name: name.into(),
+            input_derivations: BTreeMap::new(),
+            input_sources: BTreeSet::new(),
+            system: system.into(),
+            builder: builder.into(),
+            arguments: Vec::new(),
+            environment: BTreeMap::new(),
+            structured_attrs: None,
+            aterm_size_hint: 256,
             outputs: BTreeMap::new(),
             original_bindings: Vec::new(),
         }
     }
 
     /// Take ownership of a recipe for editing. Paths are recalculated at build time.
+    /// Rendered values become literals and existing inputs become explicit, since
+    /// a serialized derivation does not associate dependencies with individual fields.
     pub fn from_derivation(mut derivation: Derivation) -> Self {
         // Capture fixed paths before the caller can change the recipe name.
         // Move existing paths out of the recipe rather than cloning them.
@@ -161,7 +170,24 @@ impl DerivationBuilder {
             outputs.insert(name, spec);
         }
         Self {
-            inner: derivation,
+            store_dir: derivation.store_dir,
+            name: derivation.name,
+            system: derivation.system,
+            builder: BuilderValue::Literal(derivation.builder),
+            arguments: derivation
+                .arguments
+                .into_iter()
+                .map(BuilderValue::Literal)
+                .collect(),
+            environment: derivation
+                .environment
+                .into_iter()
+                .map(|(key, value)| (key, BuilderValue::Literal(value)))
+                .collect(),
+            input_derivations: derivation.input_derivations,
+            input_sources: derivation.input_sources,
+            structured_attrs: derivation.structured_attrs,
+            aterm_size_hint: derivation.aterm_size_hint,
             outputs,
             original_bindings,
         }
@@ -183,44 +209,56 @@ impl DerivationBuilder {
 
     /// Declare or replace an input derivation and its requested outputs.
     pub fn input_derivation(mut self, path: StorePath, input: InputDerivation) -> Self {
-        self.inner.input_derivations.insert(path, input);
+        self.input_derivations.insert(path, input);
         self
     }
 
     /// Add a directly referenced input source.
     pub fn input_source(mut self, path: StorePath) -> Self {
-        self.inner.input_sources.insert(path);
+        self.input_sources.insert(path);
         self
     }
 
-    /// Append one builder argument.
-    pub fn argument(mut self, argument: impl Into<String>) -> Self {
-        self.inner.arguments.push(argument.into());
+    /// Replace the executable. Nix does not substitute this derivation's own
+    /// output placeholders in the executable path.
+    pub fn executable(mut self, value: impl Into<BuilderValue<String>>) -> Self {
+        self.builder = value.into();
         self
     }
 
-    /// Declare or replace an ordinary environment entry.
-    pub fn environment(mut self, key: impl Into<String>, value: impl Into<Vec<u8>>) -> Self {
-        self.inner.environment.insert(key.into(), value.into());
+    /// Append a literal or tracked argument. References are resolved at build time.
+    pub fn argument(mut self, argument: impl Into<BuilderValue<String>>) -> Self {
+        self.arguments.push(argument.into());
+        self
+    }
+
+    /// Declare or replace an environment entry. Only the final value contributes
+    /// dependencies. Tracked entries reject NUL bytes and keys containing `=`.
+    pub fn environment(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<BuilderValue<Vec<u8>>>,
+    ) -> Self {
+        self.environment.insert(key.into(), value.into());
         self
     }
 
     /// Enable structured attributes with a validated JSON object.
     pub fn structured_attrs(mut self, attrs: StructuredAttrs) -> Self {
-        self.inner.structured_attrs = Some(attrs);
+        self.structured_attrs = Some(attrs);
         self
     }
 
     /// Return the derivation name without its `.drv` suffix.
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.inner.name
+        &self.name
     }
 
     /// Return the logical store directory used for path identities.
     #[must_use]
     pub fn store_dir(&self) -> &StoreDir {
-        &self.inner.store_dir
+        &self.store_dir
     }
 
     /// Return the output declarations accumulated so far.
@@ -229,51 +267,51 @@ impl DerivationBuilder {
         &self.outputs
     }
 
-    /// Return the input derivations accumulated so far.
+    /// Return explicit input derivations. Tracked values add their inputs at build time.
     #[must_use]
     pub fn input_derivations(&self) -> &BTreeMap<StorePath, InputDerivation> {
-        &self.inner.input_derivations
+        &self.input_derivations
     }
 
-    /// Return the direct input sources accumulated so far.
+    /// Return explicit sources. Tracked values add their inputs at build time.
     #[must_use]
     pub fn input_sources(&self) -> &BTreeSet<StorePath> {
-        &self.inner.input_sources
+        &self.input_sources
     }
 
     /// Return the platform identifier used to execute the builder.
     #[must_use]
     pub fn system(&self) -> &str {
-        &self.inner.system
+        &self.system
     }
 
     /// Return the executable or builtin builder identifier.
     #[must_use]
-    pub fn builder(&self) -> &str {
-        &self.inner.builder
+    pub fn builder(&self) -> &BuilderValue<String> {
+        &self.builder
     }
 
     /// Return the ordered builder arguments accumulated so far.
     #[must_use]
-    pub fn arguments(&self) -> &[String] {
-        &self.inner.arguments
+    pub fn arguments(&self) -> &[BuilderValue<String>] {
+        &self.arguments
     }
 
     /// Return ordinary environment entries accumulated so far.
     #[must_use]
-    pub fn environment_entries(&self) -> &BTreeMap<String, Vec<u8>> {
-        &self.inner.environment
+    pub fn environment_entries(&self) -> &BTreeMap<String, BuilderValue<Vec<u8>>> {
+        &self.environment
     }
 
     /// Return the structured attributes accumulated so far.
     #[must_use]
     pub fn structured_attrs_ref(&self) -> Option<&StructuredAttrs> {
-        self.inner.structured_attrs.as_ref()
+        self.structured_attrs.as_ref()
     }
 
     /// Mutably access the derivation name.
     pub fn name_mut(&mut self) -> &mut String {
-        &mut self.inner.name
+        &mut self.name
     }
 
     /// Mutably access all output declarations.
@@ -281,42 +319,43 @@ impl DerivationBuilder {
         &mut self.outputs
     }
 
-    /// Mutably access all input derivations.
+    /// Mutably access explicit input derivations.
     pub fn input_derivations_mut(&mut self) -> &mut BTreeMap<StorePath, InputDerivation> {
-        &mut self.inner.input_derivations
+        &mut self.input_derivations
     }
 
-    /// Mutably access all direct input sources.
+    /// Mutably access explicit input sources.
     pub fn input_sources_mut(&mut self) -> &mut BTreeSet<StorePath> {
-        &mut self.inner.input_sources
+        &mut self.input_sources
     }
 
     /// Mutably access the platform identifier.
     pub fn system_mut(&mut self) -> &mut String {
-        &mut self.inner.system
+        &mut self.system
     }
 
     /// Mutably access the executable or builtin builder identifier.
-    pub fn builder_mut(&mut self) -> &mut String {
-        &mut self.inner.builder
+    pub fn builder_mut(&mut self) -> &mut BuilderValue<String> {
+        &mut self.builder
     }
 
     /// Mutably access the ordered builder arguments.
-    pub fn arguments_mut(&mut self) -> &mut Vec<String> {
-        &mut self.inner.arguments
+    pub fn arguments_mut(&mut self) -> &mut Vec<BuilderValue<String>> {
+        &mut self.arguments
     }
 
     /// Mutably access all ordinary environment entries.
-    pub fn environment_mut(&mut self) -> &mut BTreeMap<String, Vec<u8>> {
-        &mut self.inner.environment
+    pub fn environment_mut(&mut self) -> &mut BTreeMap<String, BuilderValue<Vec<u8>>> {
+        &mut self.environment
     }
 
     /// Mutably access the optional structured attributes.
     pub fn structured_attrs_mut(&mut self) -> &mut Option<StructuredAttrs> {
-        &mut self.inner.structured_attrs
+        &mut self.structured_attrs
     }
 
-    /// Validate and finish construction. Returns [`Error::MissingInputHash`]
+    /// Render the final values, collect dependencies, then validate the recipe
+    /// and calculate output paths. Returns [`Error::MissingInputHash`]
     /// if calculating output paths needs a store lookup.
     pub fn build(self) -> Result<ValidatedDerivation, Error> {
         self.try_build_with_input_hashes(crate::missing_hash)
@@ -344,13 +383,12 @@ impl DerivationBuilder {
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<crate::InputDerivationHash>,
     {
-        let mut derivation = self.into_derivation();
+        let mut derivation = self.into_derivation()?;
         derivation.try_fill_output_paths(resolve)?;
         Ok(ValidatedDerivation(derivation))
     }
 
-    fn into_derivation(self) -> Derivation {
-        let mut drv = self.inner;
+    fn into_derivation(mut self) -> Result<Derivation, Error> {
         // Drop generated bindings when editing removes an output or changes
         // its addressing mode. Keep ordinary, explicitly edited values.
         for (name, path) in self.original_bindings {
@@ -360,23 +398,52 @@ impl DerivationBuilder {
             ) {
                 continue;
             }
-            let Some(value) = drv.environment.get(&name) else {
+            let Some(BuilderValue::Literal(value)) = self.environment.get(&name) else {
                 continue;
             };
             let generated = match path {
                 None => value.is_empty(),
-                Some(path) => value == path.to_absolute_path_in(&drv.store_dir).as_bytes(),
+                Some(path) => value == path.to_absolute_path_in(&self.store_dir).as_bytes(),
             };
             if generated {
-                drv.environment.remove(&name);
+                self.environment.remove(&name);
             }
         }
-        drv.outputs = self
-            .outputs
-            .into_iter()
-            .map(|(name, spec)| (name, spec.into_unresolved()))
-            .collect();
-        drv
+        let mut drv = Derivation {
+            store_dir: self.store_dir,
+            name: self.name,
+            system: self.system,
+            outputs: self
+                .outputs
+                .into_iter()
+                .map(|(name, spec)| (name, spec.into_unresolved()))
+                .collect(),
+            input_derivations: self.input_derivations,
+            input_sources: self.input_sources,
+            structured_attrs: self.structured_attrs,
+            aterm_size_hint: self.aterm_size_hint,
+            builder: String::new(),
+            arguments: Vec::with_capacity(self.arguments.len()),
+            environment: BTreeMap::new(),
+        };
+        drv.builder = self.builder.render_text(&mut drv, true)?;
+        for argument in self.arguments {
+            let text = argument.render_text(&mut drv, false)?;
+            drv.arguments.push(text);
+        }
+        for (key, value) in self.environment {
+            // Generated output bindings replace these entries during path
+            // calculation. Discard their pending dependencies as well.
+            if matches!(
+                drv.outputs.get(&key),
+                Some(Output::Deferred | Output::Fixed { .. })
+            ) {
+                continue;
+            }
+            let bytes = value.render_bytes(&mut drv, &key)?;
+            drv.environment.insert(key, bytes);
+        }
+        Ok(drv)
     }
 }
 

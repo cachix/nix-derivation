@@ -3,13 +3,13 @@
 Read, write, and hash Nix derivations in safe Rust. Calculate store paths
 without installing Nix or linking to its C++ libraries.
 
-[API reference](https://docs.rs/nix-derivation) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md) · [Migrating from 0.6](#migrating-from-06)
+[API reference](https://docs.rs/nix-derivation) · [Benchmarks](#benchmarks) · [Changelog](CHANGELOG.md) · [Migrating from 0.7](#migrating-from-07)
 
 ## Quick start
 
 ```toml
 [dependencies]
-nix-derivation = "0.7"
+nix-derivation = "0.8"
 ```
 
 Create a derivation, serialize it in the `.drv` format, and check that reading
@@ -86,6 +86,49 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+### Arguments with dependencies
+
+Pass an `Argument` wherever the builder accepts an executable, command
+argument or environment value. At build time the builder renders the final
+values and records their dependencies. You can refer to an output before
+declaring it.
+
+```rust
+use nix_derivation::{Argument, DerivationBuilder, Error, StorePath};
+
+fn main() -> Result<(), Error> {
+    let source = StorePath::from_parts([1; 20], "source")?;
+    let tools = StorePath::from_parts([2; 20], "tools")?;
+    let cp = Argument::source(tools).suffix("/bin/cp");
+    let drv = DerivationBuilder::new("copy", "x86_64-linux", cp)
+        .argument(Argument::source(source.clone()).suffix("/data"))
+        .argument(Argument::output("out"))
+        .environment("LC_ALL", "C")
+        .input_addressed_output("out")
+        .build()?;
+    assert!(drv.input_sources().contains(&source));
+    Ok(())
+}
+```
+
+Use `.prefix("-I").suffix("/include")` to turn an output into a compiler
+flag, or `Argument::concat` to combine several dependencies.
+
+| What you have | Argument |
+| --- | --- |
+| Validated producer in the same logical store | `Argument::from_output(&producer, "dev")?` |
+| Derivation path and an unresolved output | `Argument::input(drv_path, "out")` |
+| Derivation path and a declared output path | `Argument::input(drv_path, "dev").with_path(path)` |
+| Output of a generated derivation | `Argument::input_chain(drv_path, ["generated", "dev"])` |
+
+`from_output` checks the producer for the named output immediately. It uses
+the declared path when available and a downstream placeholder otherwise.
+Supply input hashes as described below.
+
+At build time, tracked requests merge with explicit inputs regardless of
+declaration order. Replacing a value drops its pending dependencies.
+Use `InputDerivation::insert_output_chain` to merge a request directly.
+
 ### Input hashes and dynamic derivations
 
 When an output path depends on other derivations, supply their
@@ -108,6 +151,11 @@ outputs.
 environment. `raw_json()` preserves the original bytes. `canonical_json()`
 returns the compact, sorted representation used in the ATerm.
 
+After resolving dynamic inputs, `attrs.export_references_graph(&store)`
+returns the distinct root paths for each graph in a structured declaration.
+The caller checks that the roots belong to the input closure and expands
+them using store metadata.
+
 Use `structured_attrs_files()` to generate `.attrs.json` and `.attrs.sh`.
 Supply scratch paths with `structured_attrs_files_with_output_paths` or
 `exportReferencesGraph` closures with `structured_attrs_files_with_reference_graphs`.
@@ -122,6 +170,23 @@ content addresses. You supply the bytes, including any NAR serialization.
 
 The crate does not evaluate Nix expressions, execute builders, or access a
 store database.
+
+## Migrating from 0.7
+
+Constructors, `.argument()` and `.environment()` still accept literals.
+Use `.executable()` to replace the executable. All three build methods
+render tracked values before resolving input hashes.
+
+- Builder accessors for the executable and arguments now expose
+  `BuilderValue<String>`. Environment entries use `BuilderValue<Vec<u8>>`.
+  Match on `BuilderValue::Literal` or `BuilderValue::Tracked` to inspect them.
+- When editing the collections directly, convert values with `.into()`,
+  for example `builder.arguments_mut().push("--verbose".into())`.
+- Builder input getters show explicit dependencies. Read the built
+  derivation for the complete input set and rendered strings and bytes.
+  Calling `into_builder()` on a finished recipe preserves those inputs as
+  explicit dependencies because the wire format stores no link to the
+  values that introduced them.
 
 ## Migrating from 0.6
 

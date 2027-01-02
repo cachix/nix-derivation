@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.8.0] - 2027-01-02
+
+### Breaking changes
+
+- `DerivationBuilder` stores the executable and arguments as
+  `BuilderValue<String>` and environment values as `BuilderValue<Vec<u8>>`.
+  The corresponding getters and mutable accessors now expose these types.
+  Use `.into()` when inserting literals or tracked arguments directly.
+
+### Added
+
+- Accept `Argument` in builder constructors, `executable`, `argument` and
+  `environment`. Build methods render the final values, validate output
+  references and merge dependencies with explicit inputs before hashing.
+- Add `InputDerivation::insert_output_chain` to merge nested output requests.
+- Parse structured graph roots with `StructuredAttrs::export_references_graph`,
+  including nested arrays, duplicate paths and subpaths.
+
+### Performance
+
+- Avoid recomputing fixed output paths during parsing and reduce allocations
+  when reading ATerm maps.
+
 ## [0.7.0] - 2026-12-29
 
 ### Breaking changes
@@ -172,6 +195,7 @@ All notable changes to this project are documented in this file.
 
 - Initial release.
 
+[0.8.0]: https://github.com/cachix/nix-derivation/releases/tag/0.8.0
 [0.7.0]: https://github.com/cachix/nix-derivation/releases/tag/0.7.0
 [0.6.1]: https://github.com/cachix/nix-derivation/releases/tag/0.6.1
 [0.6.0]: https://github.com/cachix/nix-derivation/releases/tag/0.6.0

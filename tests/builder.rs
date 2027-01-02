@@ -1,6 +1,6 @@
 use nix_derivation::{
-    DerivationBuilder, Error, InputDerivation, Output, StoreDir, StorePath, StructuredAttrs,
-    ValidatedDerivation,
+    BuilderValue, DerivationBuilder, Error, InputDerivation, Output, StoreDir, StorePath,
+    StructuredAttrs, ValidatedDerivation,
 };
 
 const OUTPUT_PATH: &str = "/nix/store/00000000000000000000000000000000-example";
@@ -82,17 +82,17 @@ fn parsed_derivation_can_be_edited_without_cloning() {
     let mut builder = original.into_builder();
     assert_eq!(builder.name(), "example");
     assert_eq!(builder.system(), "x86_64-linux");
-    assert_eq!(builder.builder(), "/bin/sh");
+    assert_eq!(builder.builder(), &BuilderValue::Literal("/bin/sh".into()));
     assert_eq!(builder.outputs().len(), 1);
     assert!(builder.input_derivations().is_empty());
     assert!(builder.input_sources().is_empty());
     assert!(builder.arguments().is_empty());
     assert!(builder.environment_entries().contains_key("out"));
     assert!(builder.structured_attrs_ref().is_none());
-    builder.arguments_mut().push("--verbose".to_owned());
+    builder.arguments_mut().push("--verbose".into());
     builder
         .environment_mut()
-        .insert("mode".to_owned(), b"release".to_vec());
+        .insert("mode".to_owned(), b"release".into());
 
     let edited = builder.build().unwrap();
     assert_eq!(edited.arguments(), ["--verbose"]);

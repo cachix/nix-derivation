@@ -1,7 +1,7 @@
 //! Validated structured attributes and builder-file materialization.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, OnceLock};
 
@@ -55,6 +55,39 @@ impl StructuredAttrs {
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.object().get(key)
+    }
+
+    /// Read the roots requested by structured `exportReferencesGraph`.
+    ///
+    /// Call after resolving dynamic inputs. Each graph accepts a store path
+    /// or nested arrays of paths. Subpaths select their containing store object.
+    /// Missing and non-object declarations request no graphs, as in Nix.
+    /// The caller checks input closure membership and supplies the expanded
+    /// graphs to [`crate::Derivation::structured_attrs_files_with_reference_graphs`].
+    pub fn export_references_graph(
+        &self,
+        store_dir: &StoreDir,
+    ) -> Result<BTreeMap<String, BTreeSet<StorePath>>, Error> {
+        let mut graphs = BTreeMap::new();
+        for (key, value) in reference_graph_entries(self.object()) {
+            let mut roots = BTreeSet::new();
+            let mut pending = vec![value];
+            while let Some(value) = pending.pop() {
+                match value {
+                    Value::String(path) => {
+                        roots.insert(store_dir.parse_path_root(path.as_bytes())?);
+                    }
+                    Value::Array(values) => pending.extend(values.iter().rev()),
+                    _ => {
+                        return Err(Error::StructuredAttrs(format!(
+                            "exportReferencesGraph entry {key:?} must contain paths or arrays of paths"
+                        )));
+                    }
+                }
+            }
+            graphs.insert(key.clone(), roots);
+        }
+        Ok(graphs)
     }
 
     /// Iterate over top-level attributes in canonical key order.
@@ -131,7 +164,9 @@ pub(super) fn files(
     reference_graphs: &BTreeMap<String, Value>,
 ) -> Result<StructuredAttrsFiles, Error> {
     let object = attrs.object();
-    let requested = requested_reference_graphs(object);
+    let requested: Vec<_> = reference_graph_entries(object)
+        .map(|(key, _)| key.as_str())
+        .collect();
     if !requested
         .iter()
         .copied()
@@ -180,13 +215,12 @@ pub(super) fn files(
     })
 }
 
-/// The keys of `exportReferencesGraph`, which Nix ignores with a warning
-/// when it is not an object.
-fn requested_reference_graphs(object: &Map<String, Value>) -> Vec<&str> {
-    match object.get("exportReferencesGraph") {
-        Some(Value::Object(graphs)) => graphs.keys().map(String::as_str).collect(),
-        _ => Vec::new(),
-    }
+fn reference_graph_entries(object: &Map<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    object
+        .get("exportReferencesGraph")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
 }
 
 struct OutputReplacements<'a> {
