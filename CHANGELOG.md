@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- `DerivationBuilder::render` returns a `RenderedDerivation` with the complete
+  input set. Stores can load input hashes asynchronously before finishing
+  the recipe with `try_build_with_input_hashes`.
+
 ## [0.8.0] - 2027-01-02
 
 ### Breaking changes
