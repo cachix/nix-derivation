@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Add `Argument` and the builder methods `try_executable`, `try_argument` and
+  `try_environment` for values that record source and derivation dependencies.
+- Add `InputDerivation::insert_output_chain` to merge nested output requests.
+- Parse structured graph roots with `StructuredAttrs::export_references_graph`,
+  including nested arrays, duplicate paths and subpaths.
+
 ## [0.7.0] - 2026-12-29
 
 ### Breaking changes

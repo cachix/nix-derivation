@@ -86,6 +86,39 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+### Arguments with dependencies
+
+The unreleased `Argument` API records dependencies while rendering commands.
+Use `try_executable`, `try_argument` and `try_environment` to attach values to
+a builder. Plain `argument` and `environment` calls still accept literal values.
+
+```rust
+use nix_derivation::{Argument, DerivationBuilder, Error, StorePath};
+
+fn main() -> Result<(), Error> {
+    let source = StorePath::from_parts([1; 20], "source")?;
+    let drv = DerivationBuilder::new("copy", "x86_64-linux", "/bin/cp")
+        .input_addressed_output("out")
+        .try_argument(Argument::concat([
+            Argument::source(source.clone()),
+            "/data".into(),
+        ]))?
+        .try_argument(Argument::output("out"))?
+        .build()?;
+    assert!(drv.input_sources().contains(&source));
+    Ok(())
+}
+```
+
+For another derivation's output, use
+`Argument::input_output(drv_path, ["generated", "dev"], None)`. This records
+a request for `dev` on the derivation produced by `generated` and renders a
+downstream placeholder. For an output whose producer declares a concrete
+path, supply `Some(path)`. Shared prefixes merge with existing requests.
+Use `InputDerivation::insert_output_chain` to merge a request directly.
+Declare explicit inputs before attaching arguments, since `input_derivation`
+replaces the full request for a producer.
+
 ### Input hashes and dynamic derivations
 
 When an output path depends on other derivations, supply their
@@ -107,6 +140,11 @@ outputs.
 `structured_attrs()` exposes the `__json` object separately from the ordinary
 environment. `raw_json()` preserves the original bytes. `canonical_json()`
 returns the compact, sorted representation used in the ATerm.
+
+After resolving dynamic inputs, `attrs.export_references_graph(&store)`
+returns the distinct root paths for each graph in a structured declaration.
+The caller checks that the roots belong to the input closure and expands
+them using store metadata.
 
 Use `structured_attrs_files()` to generate `.attrs.json` and `.attrs.sh`.
 Supply scratch paths with `structured_attrs_files_with_output_paths` or

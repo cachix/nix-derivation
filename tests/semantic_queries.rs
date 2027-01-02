@@ -579,3 +579,57 @@ fn shared_placeholder_requires_consistent_realized_paths() {
     assert_eq!(same.arguments(), [LEAF_PATH]);
     assert_eq!(same.input_sources().len(), 1);
 }
+
+#[test]
+fn structured_graph_roots_are_scoped_flattened_and_deduplicated() {
+    let leaf: StorePath = LEAF_PATH.parse().unwrap();
+    let other: StorePath = OTHER_PATH.parse().unwrap();
+    for dir in [
+        StoreDir::default(),
+        StoreDir::new("/custom/store").unwrap(),
+        StoreDir::new("/").unwrap(),
+    ] {
+        let a = dir.render_path(&leaf);
+        let b = dir.render_path(&other);
+        let attrs = StructuredAttrs::from_json_bytes(
+            serde_json::json!({
+                "exportReferencesGraph": {
+                    "empty": [], "one": a, "both": [b, [[a]], format!("{a}/include"), a]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let graphs = attrs.export_references_graph(&dir).unwrap();
+        assert_eq!(graphs.len(), 3);
+        assert!(graphs["empty"].is_empty());
+        assert_eq!(graphs["one"], BTreeSet::from([leaf.clone()]));
+        assert_eq!(
+            graphs["both"],
+            BTreeSet::from([leaf.clone(), other.clone()])
+        );
+    }
+}
+
+#[test]
+fn structured_graph_roots_ignore_non_objects_and_reject_bad_entries() {
+    let dir = StoreDir::default();
+    for json in ["{}", r#"{"exportReferencesGraph":false}"#] {
+        let attrs = StructuredAttrs::from_json_bytes(json).unwrap();
+        assert!(attrs.export_references_graph(&dir).unwrap().is_empty());
+    }
+    for value in [
+        serde_json::json!([[false]]),
+        serde_json::json!("/nix/store-extra/33333333333333333333333333333333-leaf"),
+        serde_json::json!("/nix/store/invalid"),
+    ] {
+        let attrs = StructuredAttrs::from_json_bytes(
+            serde_json::json!({
+                "exportReferencesGraph": {"bad": value}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(attrs.export_references_graph(&dir).is_err());
+    }
+}
