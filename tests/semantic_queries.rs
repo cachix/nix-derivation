@@ -173,10 +173,10 @@ fn dynamic_input_resolution_rewrites_single_and_recursive_chains() {
         Some(StructuredAttrs::from_json_bytes(json).unwrap()),
     );
     let mut consumer_builder = consumer.into_builder();
-    *consumer_builder.builder_mut() = format!("{direct_placeholder}/bin/builder");
+    *consumer_builder.builder_mut() = format!("{direct_placeholder}/bin/builder").into();
     consumer_builder.environment_mut().insert(
         format!("dynamic-{direct_placeholder}"),
-        generated_placeholder.as_bytes().to_vec(),
+        generated_placeholder.as_bytes().into(),
     );
     let consumer = consumer_builder.build().unwrap();
 

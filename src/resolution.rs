@@ -176,14 +176,14 @@ impl ValidatedDerivation {
         if self.input_derivations().is_empty() {
             return Ok(self);
         }
-        let mut builder = self.into_builder();
-        builder.input_derivations_mut().clear();
-        builder.input_sources_mut().extend(sources);
-        rewrites.rewrite_in_place(builder.builder_mut());
-        for argument in builder.arguments_mut() {
+        let mut drv = self.into_derivation();
+        drv.input_derivations.clear();
+        drv.input_sources.extend(sources);
+        rewrites.rewrite_in_place(&mut drv.builder);
+        for argument in &mut drv.arguments {
             rewrites.rewrite_in_place(argument);
         }
-        let environment = builder.environment_mut();
+        let environment = &mut drv.environment;
         for (mut key, mut value) in std::mem::take(environment) {
             rewrites.rewrite_in_place(&mut key);
             if let Some(new) = rewrites.rewrite_bytes(&value) {
@@ -196,10 +196,10 @@ impl ValidatedDerivation {
                 .into());
             }
         }
-        if let Some(attrs) = builder.structured_attrs_mut() {
+        if let Some(attrs) = &mut drv.structured_attrs {
             *attrs = attrs.rewritten(&rewrites)?;
         }
-        Ok(builder.build()?)
+        Ok(drv.into_builder().build()?)
     }
 }
 

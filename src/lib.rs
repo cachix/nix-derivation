@@ -44,7 +44,7 @@ pub mod store_path;
 pub mod structured_attrs;
 mod write;
 
-pub use argument::Argument;
+pub use argument::{Argument, BuilderValue};
 pub use builder::{DerivationBuilder, ExportReferencesGraph, OutputSpec, ValidatedDerivation};
 pub use derived_path::{
     DerivedPath, DrvOutput, DrvOutputParseError, NamedOutputs, OutputName, OutputSelection,

@@ -1,7 +1,7 @@
 //! Dependency-aware values for derivation builders.
 
 use crate::{
-    DerivationBuilder, Error, InputDerivation, MAX_DYNAMIC_INPUT_DEPTH, StoreDir, StorePath,
+    Derivation, Error, InputDerivation, MAX_DYNAMIC_INPUT_DEPTH, StoreDir, StorePath,
     ValidatedDerivation, store_path,
 };
 
@@ -16,19 +16,19 @@ use crate::{
 ///
 /// let headers = StorePath::from_parts([1; 20], "headers")?;
 /// let drv = DerivationBuilder::new("example", "x86_64-linux", "/bin/cc")
-///     .input_addressed_output("out")
-///     .try_argument(Argument::source(headers.clone()).prefix("-I").suffix("/include"))?
+///     .argument(Argument::source(headers.clone()).prefix("-I").suffix("/include"))
 ///     .argument("-o")
-///     .try_argument(Argument::output("out"))?
+///     .argument(Argument::output("out"))
+///     .input_addressed_output("out")
 ///     .build()?;
 /// assert!(drv.input_sources().contains(&headers));
 /// # Ok::<(), nix_derivation::Error>(())
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use]
 pub struct Argument(Vec<Part>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Part {
     Literal(Vec<u8>),
     Source(StorePath),
@@ -121,7 +121,7 @@ impl Argument {
         self
     }
 
-    /// Refer to an output already declared on this builder by its placeholder.
+    /// Refer to an output by its placeholder. The output must exist at build time.
     pub fn output(name: impl Into<String>) -> Self {
         Self(vec![Part::Output(name.into())])
     }
@@ -143,14 +143,14 @@ impl Argument {
         Self(parts.into_iter().flat_map(|part| part.0).collect())
     }
 
-    fn render(self, builder: &mut DerivationBuilder) -> Result<Vec<u8>, Error> {
+    fn render(self, drv: &mut Derivation, executable: bool) -> Result<Vec<u8>, Error> {
         let mut bytes = Vec::new();
         for part in self.0 {
             match part {
                 Part::Literal(value) => bytes.extend(value),
                 Part::Source(path) => {
-                    bytes.extend(builder.store_dir().render_path(&path).into_bytes());
-                    builder.input_sources_mut().insert(path);
+                    bytes.extend(drv.store_dir().render_path(&path).into_bytes());
+                    drv.input_sources.insert(path);
                 }
                 Part::Input {
                     base,
@@ -159,11 +159,11 @@ impl Argument {
                     producer_store,
                 } => {
                     if let Some(store) = producer_store
-                        && &store != builder.store_dir()
+                        && &store != drv.store_dir()
                     {
                         return Err(Error::InvalidDerivation(format!(
                             "producer store {store} differs from builder store {}",
-                            builder.store_dir()
+                            drv.store_dir()
                         )));
                     }
                     if !base.is_derivation() {
@@ -173,11 +173,10 @@ impl Argument {
                         return Err(store_path::Error::DerivedPathTooDeep.into());
                     }
                     let rendered = match declared_path {
-                        Some(path) => builder.store_dir().render_path(&path),
+                        Some(path) => drv.store_dir().render_path(&path),
                         None => store_path::downstream_placeholder(&base, &chain)?,
                     };
-                    builder
-                        .input_derivations_mut()
+                    drv.input_derivations
                         .entry(base)
                         .or_default()
                         .insert_output_chain(chain)?;
@@ -190,7 +189,12 @@ impl Argument {
                     ));
                 }
                 Part::Output(name) => {
-                    if !builder.outputs().contains_key(&name) {
+                    if executable {
+                        return Err(Error::InvalidDerivation(
+                            "builder executable cannot reference its own outputs".into(),
+                        ));
+                    }
+                    if !drv.outputs.contains_key(&name) {
                         return Err(Error::InvalidDerivation(format!(
                             "undeclared output {name:?}"
                         )));
@@ -206,10 +210,6 @@ impl Argument {
         }
         Ok(bytes)
     }
-
-    fn text(self, builder: &mut DerivationBuilder, field: &'static str) -> Result<String, Error> {
-        String::from_utf8(self.render(builder)?).map_err(|_| Error::InvalidUtf8 { field })
-    }
 }
 
 impl From<&str> for Argument {
@@ -224,44 +224,66 @@ impl From<String> for Argument {
     }
 }
 
-impl DerivationBuilder {
-    /// Set the builder executable, recording any inputs in its path.
-    ///
-    /// Nix does not substitute the builder's own output placeholders in the
-    /// executable path, so this rejects [`Argument::output`] anywhere in the value.
-    pub fn try_executable(mut self, value: Argument) -> Result<Self, Error> {
-        if value.0.iter().any(|part| matches!(part, Part::Output(_))) {
-            return Err(Error::InvalidDerivation(
-                "builder executable cannot reference its own outputs".into(),
-            ));
-        }
-        let program = value.text(&mut self, "builder")?;
-        *self.builder_mut() = program;
-        Ok(self)
-    }
+/// An unrendered value in a [`crate::DerivationBuilder`].
+///
+/// Strings and byte buffers convert to literals. An [`Argument`] keeps its
+/// dependency information until the builder renders the final recipe.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuilderValue<T> {
+    /// A value stored verbatim, including existing ATerm data.
+    Literal(T),
+    /// A value that can register dependencies and reference outputs.
+    Tracked(Argument),
+}
 
-    /// Append a UTF-8 builder argument and record its input dependencies.
-    pub fn try_argument(mut self, value: Argument) -> Result<Self, Error> {
-        let argument = value.text(&mut self, "argument")?;
-        Ok(self.argument(argument))
+impl<T: Into<String>> From<T> for BuilderValue<String> {
+    fn from(value: T) -> Self {
+        Self::Literal(value.into())
     }
+}
 
-    /// Set a byte-valued environment entry and record its dependencies.
-    /// The key must contain neither NUL nor `=`.
-    /// Replacing an entry keeps previously declared inputs.
-    pub fn try_environment(
-        mut self,
-        key: impl Into<String>,
-        value: Argument,
-    ) -> Result<Self, Error> {
-        let key = key.into();
-        if key.contains(['\0', '=']) {
-            return Err(Error::InvalidDerivation(format!(
-                "environment key {key:?} contains a NUL byte or '='"
-            )));
+impl<T: Into<Vec<u8>>> From<T> for BuilderValue<Vec<u8>> {
+    fn from(value: T) -> Self {
+        Self::Literal(value.into())
+    }
+}
+
+impl<T> From<Argument> for BuilderValue<T> {
+    fn from(value: Argument) -> Self {
+        Self::Tracked(value)
+    }
+}
+
+impl BuilderValue<String> {
+    pub(super) fn render_text(
+        self,
+        drv: &mut Derivation,
+        executable: bool,
+    ) -> Result<String, Error> {
+        match self {
+            Self::Literal(text) => Ok(text),
+            Self::Tracked(arg) => {
+                String::from_utf8(arg.render(drv, executable)?).map_err(|_| Error::InvalidUtf8 {
+                    field: if executable { "builder" } else { "argument" },
+                })
+            }
         }
-        let bytes = value.render(&mut self)?;
-        Ok(self.environment(key, bytes))
+    }
+}
+
+impl BuilderValue<Vec<u8>> {
+    pub(super) fn render_bytes(self, drv: &mut Derivation, key: &str) -> Result<Vec<u8>, Error> {
+        match self {
+            Self::Literal(bytes) => Ok(bytes),
+            Self::Tracked(arg) => {
+                if key.contains(['\0', '=']) {
+                    return Err(Error::InvalidDerivation(format!(
+                        "environment key {key:?} contains a NUL byte or '='"
+                    )));
+                }
+                arg.render(drv, false)
+            }
+        }
     }
 }
 

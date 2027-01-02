@@ -4,10 +4,18 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Breaking changes
+
+- `DerivationBuilder` stores the executable and arguments as
+  `BuilderValue<String>` and environment values as `BuilderValue<Vec<u8>>`.
+  The corresponding getters and mutable accessors now expose these types.
+  Use `.into()` when inserting literals or tracked arguments directly.
+
 ### Added
 
-- Add `Argument` and the builder methods `try_executable`, `try_argument` and
-  `try_environment` for values that record source and derivation dependencies.
+- Accept `Argument` in builder constructors, `executable`, `argument` and
+  `environment`. Build methods render the final values, validate output
+  references and merge dependencies with explicit inputs before hashing.
 - Add `InputDerivation::insert_output_chain` to merge nested output requests.
 - Parse structured graph roots with `StructuredAttrs::export_references_graph`,
   including nested arrays, duplicate paths and subpaths.
