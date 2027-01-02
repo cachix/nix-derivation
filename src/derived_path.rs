@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::store_path::{self, StoreDir, StorePath};
+use crate::{InputDerivation, MAX_DYNAMIC_INPUT_DEPTH};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 use thiserror::Error;
@@ -299,6 +300,23 @@ impl<P> SingleDerivedPath<P> {
         }
     }
 
+    /// Convert just the opaque base, preserving every validated output name.
+    /// The callback runs once, even for a nested chain.
+    pub fn try_map_base<Q, E>(
+        &self,
+        map: impl FnOnce(&P) -> Result<Q, E>,
+    ) -> Result<SingleDerivedPath<Q>, E> {
+        let (base, outputs) = self.components();
+        let mut path = SingleDerivedPath::Opaque(map(base)?);
+        for name in outputs {
+            path = SingleDerivedPath::Built {
+                drv_path: Box::new(path),
+                output: OutputName(name.to_owned()),
+            };
+        }
+        Ok(path)
+    }
+
     /// Return the concrete store-path representation at the base of the chain.
     #[must_use]
     pub fn base(&self) -> &P {
@@ -316,7 +334,7 @@ impl SingleDerivedPath<String> {
     /// Parse a caret-separated path without validating its opaque base.
     ///
     /// This is intended for transport boundaries. Store implementations should
-    /// subsequently validate the base with [`SingleDerivedPath::parse_in`].
+    /// subsequently validate the base with [`Self::try_map_base`].
     pub fn parse(value: &str) -> Result<Self, store_path::Error> {
         parse_string_single(value, '^')
     }
@@ -404,6 +422,21 @@ pub enum DerivedPath<P = StorePath> {
 }
 
 impl<P> DerivedPath<P> {
+    /// Convert the opaque base without rendering or reparsing the expression.
+    /// Retains the dynamic chain and the final wildcard or named selection.
+    pub fn try_map_base<Q, E>(
+        &self,
+        map: impl FnOnce(&P) -> Result<Q, E>,
+    ) -> Result<DerivedPath<Q>, E> {
+        Ok(match self {
+            Self::Opaque(path) => DerivedPath::Opaque(map(path)?),
+            Self::Built { drv_path, outputs } => DerivedPath::Built {
+                drv_path: drv_path.try_map_base(map)?,
+                outputs: outputs.clone(),
+            },
+        })
+    }
+
     /// Return the opaque base at the root of this expression.
     #[must_use]
     pub fn base(&self) -> &P {
@@ -474,6 +507,53 @@ impl FromStr for DerivedPath<StorePath> {
     }
 }
 
+impl InputDerivation {
+    /// Iterate over the explicit output requests rooted at `base`.
+    ///
+    /// Each request groups the selected outputs of one derivation, in the
+    /// order of [`Self::walk`]. An intermediate output that produces another
+    /// derivation appears in the chain, and is only requested separately
+    /// when explicitly selected. Invalid names are reported as encountered.
+    ///
+    /// ```
+    /// use nix_derivation::{InputDerivation, StorePath};
+    ///
+    /// let base = StorePath::from_parts([1; 20], "generator.drv")?;
+    /// let mut input = InputDerivation::default();
+    /// input.insert_output_chain(["generated", "out"])?;
+    /// input.insert_output_chain(["generated", "dev"])?;
+    /// let requests = input.requests(&base).collect::<Result<Vec<_>, _>>()?;
+    /// assert_eq!(requests.len(), 1);
+    /// assert_eq!(requests[0].to_string(), format!("{base}^generated^dev,out"));
+    /// # Ok::<(), nix_derivation::Error>(())
+    /// ```
+    pub fn requests<'a>(
+        &'a self,
+        base: &'a StorePath,
+    ) -> impl Iterator<Item = Result<DerivedPath, store_path::Error>> + 'a {
+        let mut chain = Vec::new();
+        self.walk().filter_map(move |node| {
+            if let Some(edge) = node.dynamic_output() {
+                chain.truncate(node.depth() - 1);
+                chain.push(edge);
+            }
+            let outputs = node.input().outputs();
+            if outputs.is_empty() {
+                return None;
+            }
+            Some(
+                parse_single(base.clone(), chain.iter().copied(), MAX_DYNAMIC_INPUT_DEPTH)
+                    .and_then(|drv_path| {
+                        Ok(DerivedPath::Built {
+                            drv_path,
+                            outputs: OutputSelection::named(outputs)?,
+                        })
+                    }),
+            )
+        })
+    }
+}
+
 fn parse_single<'a, P>(
     base: P,
     outputs: impl Iterator<Item = &'a str>,
@@ -500,7 +580,7 @@ fn parse_string_single(
     parse_single(
         parts.next().unwrap_or_default().to_owned(),
         parts,
-        crate::MAX_DYNAMIC_INPUT_DEPTH + 1,
+        MAX_DYNAMIC_INPUT_DEPTH + 1,
     )
 }
 
@@ -527,7 +607,7 @@ fn parse_store_single(
 ) -> Result<SingleDerivedPath<StorePath>, store_path::Error> {
     let (base, parts) = store_parts(store_dir, value, separator)?;
     // A single path may have one final output after all its generated edges.
-    parse_single(base, parts, crate::MAX_DYNAMIC_INPUT_DEPTH + 1)
+    parse_single(base, parts, MAX_DYNAMIC_INPUT_DEPTH + 1)
 }
 
 fn parse_store_derived(
@@ -540,7 +620,7 @@ fn parse_store_derived(
         return Ok(DerivedPath::Opaque(base));
     };
     Ok(DerivedPath::Built {
-        drv_path: parse_single(base, parts, crate::MAX_DYNAMIC_INPUT_DEPTH)?,
+        drv_path: parse_single(base, parts, MAX_DYNAMIC_INPUT_DEPTH)?,
         outputs: outputs.parse()?,
     })
 }

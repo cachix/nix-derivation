@@ -129,6 +129,28 @@ At build time, tracked requests merge with explicit inputs regardless of
 declaration order. Replacing a value drops its pending dependencies.
 Use `InputDerivation::insert_output_chain` to merge a request directly.
 
+### Preparing arguments and environment variables for execution
+
+Once the builder's output destinations are known, construct
+`OutputRewrites::for_derivation(&drv, &paths)?` with a `BTreeMap<String, StorePath>`
+containing a destination for every output. Include scratch paths for floating
+outputs. When redirecting a known output during a rebuild, keep its store path
+name and change only the hash. Nix replaces that hash wherever it occurs,
+including outside full paths.
+
+- `argument` expands output placeholders and redirects known hashes in one argument.
+- `bindings` consumes an ordinary environment map and yields `BuilderBinding`
+  entries in original key order. It selects `passAsFile` entries and hashes
+  their original names before expanding variable names and values. If `file`
+  is present, write the bytes to that basename in the build directory and
+  set the variable to the file's path.
+
+For placeholder expansion alone, use `OutputRewrites::new(&store, &paths)?`.
+It preserves unknown placeholders and expands each match once.
+For structured attributes, use the same paths for argument expansion and
+`structured_attrs_files_with_output_paths`. Structured files take the place
+of ordinary environment bindings.
+
 ### Input hashes and dynamic derivations
 
 When an output path depends on other derivations, supply their
@@ -151,6 +173,13 @@ output paths using the loaded hashes. This renders the recipe only once.
 - `try_resolve_dynamic_inputs` takes a callback from `&SingleDerivedPath` to
   `Result<StorePath, E>`. It replaces placeholders and adds the selected
   outputs as source inputs. Dynamic inputs can nest up to 256 levels.
+
+For read-only planning, `input.requests(&base)` walks an `InputDerivation`
+and yields one `DerivedPath` per group of requested outputs. A chain like
+`generator.drv^generated^dev,out` keeps both outputs together.
+Use `request.try_map_base(|s| store.parse_path(s.as_bytes()))` to convert a
+`DerivedPath<String>` into a `DerivedPath<StorePath>` while preserving the
+chain and output selection. The same method works on `SingleDerivedPath`.
 
 ### Structured attributes
 
