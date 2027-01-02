@@ -353,7 +353,7 @@ fn structured_attrs_match_nix_shell_shape() {
         .as_bytes()
     );
 
-    let scratch: StorePath = "/nix/store/11111111111111111111111111111111-example-scratch"
+    let scratch: StorePath = "/nix/store/11111111111111111111111111111111-example"
         .parse()
         .unwrap();
     let scratch_files = derivation

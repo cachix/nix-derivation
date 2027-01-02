@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
+## Unreleased
+
+### Added
+
+- Expand output placeholders in builder arguments, environment names and
+  binary values with `OutputRewrites`. Its `bindings` iterator supplies the
+  variable name, filename and contents for each `passAsFile` entry.
+- Redirect known output hashes to scratch hashes during rebuilds with
+  `OutputRewrites::for_derivation` and the structured attribute file helpers.
+- Convert the base of a `SingleDerivedPath` or `DerivedPath` with
+  `try_map_base`. Iterate over grouped output requests in a dynamic input
+  tree with `InputDerivation::requests`.
+
+### Changed
+
+- Structured attribute file helpers now reject scratch paths that rename
+  an output with a known store path. Change only the hash part so embedded
+  references and the `outputs` attribute resolve to the same destination.
+
 ## [0.8.1] - 2027-01-02
 
 ### Added

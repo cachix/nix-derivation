@@ -32,6 +32,7 @@ use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 mod argument;
+mod bindings;
 mod builder;
 mod derived_path;
 pub mod hash;
@@ -45,6 +46,7 @@ pub mod structured_attrs;
 mod write;
 
 pub use argument::{Argument, BuilderValue};
+pub use bindings::{BuilderBinding, OutputRewrites};
 pub use builder::{
     DerivationBuilder, ExportReferencesGraph, OutputSpec, RenderedDerivation, ValidatedDerivation,
 };
@@ -1283,10 +1285,11 @@ impl Derivation {
 
     /// Materialize structured-attribute files using the builder's output paths.
     ///
-    /// Nix substitutes output placeholders with scratch paths immediately
+    /// Nix expands placeholders and redirects known output hashes immediately
     /// before exposing `.attrs.json` and `.attrs.sh` to a builder. Callers that
     /// use redirected, floating, deferred, or impure outputs must supply those
-    /// concrete paths here.
+    /// concrete paths here. When redirecting a known path, preserve its name
+    /// and change only the hash.
     pub fn structured_attrs_files_with_output_paths(
         &self,
         output_paths: &BTreeMap<String, StorePath>,
@@ -1304,17 +1307,13 @@ impl Derivation {
         let Some(attrs) = self.structured_attrs.as_ref() else {
             return Ok(None);
         };
-        if !self.outputs.keys().eq(output_paths.keys()) {
-            return Err(Error::StructuredAttrs(
-                "concrete output paths do not match the derivation outputs".to_owned(),
-            ));
-        }
-        Ok(Some(structured_attrs::files(
-            attrs,
-            &self.store_dir,
-            output_paths,
-            reference_graphs,
-        )?))
+        let redirects =
+            bindings::OutputRedirects::for_derivation(self, output_paths, Error::StructuredAttrs)?;
+        let mut files =
+            structured_attrs::files(attrs, &self.store_dir, output_paths, reference_graphs)?;
+        redirects.apply(&mut files.json);
+        redirects.apply(&mut files.shell);
+        Ok(Some(files))
     }
 }
 

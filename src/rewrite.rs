@@ -14,7 +14,7 @@ pub(crate) fn candidates(value: &[u8]) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Rewrites(HashMap<String, String>);
 
 impl Rewrites {

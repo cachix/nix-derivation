@@ -362,3 +362,89 @@ fn separators_in_store_directories_are_part_of_the_base() {
         parsed
     );
 }
+
+#[test]
+fn mapping_a_transport_base_preserves_selections_and_chains() {
+    let store = StoreDir::new("/alt^store/!test").unwrap();
+    let base = store.render_path(&path());
+    let parse = |s: &String| store.parse_path(s.as_bytes());
+    let opaque = DerivedPath::Opaque(base.clone());
+    assert_eq!(
+        opaque.try_map_base(parse).unwrap(),
+        DerivedPath::Opaque(path())
+    );
+
+    for selection in [
+        OutputSelection::All,
+        OutputSelection::named(["dev", "out"]).unwrap(),
+    ] {
+        let request = DerivedPath::Built {
+            drv_path: SingleDerivedPath::Built {
+                drv_path: Box::new(SingleDerivedPath::Opaque(base.clone())),
+                output: "generated".parse().unwrap(),
+            },
+            outputs: selection.clone(),
+        };
+        let mapped = request.try_map_base(parse).unwrap();
+        assert_eq!(
+            mapped.render(&store),
+            format!("{base}^generated^{selection}")
+        );
+        assert_eq!(
+            request.try_map_base(|_| Err::<StorePath, _>("bad base")),
+            Err("bad base")
+        );
+    }
+    let chain = SingleDerivedPath::<String>::parse("remote^first^second").unwrap();
+    let mapped = chain
+        .try_map_base(|s| {
+            assert_eq!(s, "remote");
+            Ok::<_, ()>(path())
+        })
+        .unwrap();
+    assert_eq!(mapped.components(), (&path(), vec!["first", "second"]));
+}
+
+#[test]
+fn input_requests_group_direct_outputs_and_follow_generated_derivations() {
+    let mut input = nix_derivation::InputDerivation::new(["out", "a"]);
+    input.insert_output_chain(["a", "nested", "out"]).unwrap();
+    input.insert_output_chain(["a", "nested", "dev"]).unwrap();
+    input.insert_output_chain(["b", "tool"]).unwrap();
+    let base = path();
+    let requests = input
+        .requests(&base)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let store = StoreDir::default();
+    let base = store.render_path(&base);
+    assert_eq!(
+        requests
+            .iter()
+            .map(|req| req.render(&store))
+            .collect::<Vec<_>>(),
+        [
+            format!("{base}^a,out"),
+            format!("{base}^a^nested^dev,out"),
+            format!("{base}^b^tool")
+        ]
+    );
+}
+
+#[test]
+fn input_requests_skip_empty_nodes_and_validate_names() {
+    use nix_derivation::{InputDerivation, store_path::Error};
+    let base = path();
+    assert!(InputDerivation::default().requests(&base).next().is_none());
+    for input in [
+        InputDerivation::new(["bad name"]),
+        InputDerivation::default()
+            .with_dynamic_output("bad name", InputDerivation::new(["out"]))
+            .unwrap(),
+    ] {
+        assert_eq!(
+            input.requests(&base).next().unwrap(),
+            Err(Error::InvalidOutputName("bad name".into()))
+        );
+    }
+}
