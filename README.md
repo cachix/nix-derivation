@@ -138,6 +138,13 @@ When an output path depends on other derivations, supply their
 `try_` variants for fallible lookups. Validation skips lookups for deferred
 outputs.
 
+If your store loads inputs asynchronously, call `builder.render()?` first.
+The resulting `RenderedDerivation` exposes the logical store directory and
+all explicit and tracked inputs. Load the paths in `input_derivations().keys()`
+and check `input_sources()` against your store.
+Then call `try_build_with_input_hashes` on the same value to calculate
+output paths using the loaded hashes. This renders the recipe only once.
+
 - `hash_input_derivation_modulo` computes a derivation's identity as an input.
 - `hash_output_path_modulo` returns `OutputPathHash::Ready` or
   `OutputPathHash::Deferred` for input-addressed or deferred outputs.
@@ -182,8 +189,9 @@ render tracked values before resolving input hashes.
   Match on `BuilderValue::Literal` or `BuilderValue::Tracked` to inspect them.
 - When editing the collections directly, convert values with `.into()`,
   for example `builder.arguments_mut().push("--verbose".into())`.
-- Builder input getters show explicit dependencies. Read the built
-  derivation for the complete input set and rendered strings and bytes.
+- Builder input getters show explicit dependencies. Call `render()` to see
+  the complete input set. Read the finished derivation for the rendered
+  executable, arguments and environment.
   Calling `into_builder()` on a finished recipe preserves those inputs as
   explicit dependencies because the wire format stores no link to the
   values that introduced them.

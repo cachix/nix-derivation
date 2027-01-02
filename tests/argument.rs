@@ -10,6 +10,66 @@ fn path(id: u8, name: &str) -> StorePath {
 }
 
 #[test]
+fn render_exposes_final_inputs_before_resolving_hashes() {
+    let dir = StoreDir::new("/alt/store").unwrap();
+    let tool = path(1, "compiler");
+    let headers = path(2, "headers.drv");
+    let builder = DerivationBuilder::new_in_store(
+        dir.clone(),
+        "example",
+        "x",
+        Argument::source(tool.clone()).suffix("/bin/cc"),
+    )
+    .input_derivation(headers.clone(), InputDerivation::new(["out"]))
+    .argument(Argument::input(headers.clone(), "dev").prefix("-I"))
+    .environment("FLAGS", Argument::bytes([0xff]))
+    .environment("out", Argument::source(path(3, "overwritten")))
+    .input_addressed_output("out");
+
+    let rendered = builder.clone().render().unwrap();
+    assert_eq!(rendered.store_dir(), &dir);
+    assert_eq!(rendered.input_sources(), &BTreeSet::from([tool.clone()]));
+    assert_eq!(rendered.input_derivations().len(), 1);
+    assert_eq!(
+        rendered.input_derivations()[&headers],
+        InputDerivation::new(["dev", "out"])
+    );
+
+    let direct = builder.build_with_input_hashes(|_| [9; 32]).unwrap();
+    let mut lookups = Vec::new();
+    let finished = rendered
+        .try_build_with_input_hashes(|input| {
+            lookups.push(input.clone());
+            Ok::<_, ()>([9; 32])
+        })
+        .unwrap();
+    assert_eq!(lookups, [headers]);
+    assert_eq!(
+        finished.builder(),
+        format!("{}/bin/cc", dir.render_path(&tool))
+    );
+    assert_eq!(finished.environment()["FLAGS"], [0xff]);
+    assert_eq!(finished.to_aterm_bytes(), direct.to_aterm_bytes());
+    assert_eq!(finished.drv_path(), direct.drv_path());
+}
+
+#[test]
+fn render_checks_structure_and_preserves_resolver_errors() {
+    let builder = DerivationBuilder::new("example", "x", "/builder");
+    assert!(builder.clone().render().is_err());
+    let dep = path(1, "dep.drv");
+    let rendered = builder
+        .input_addressed_output("out")
+        .argument(Argument::input(dep.clone(), "out"))
+        .render()
+        .unwrap();
+    assert!(matches!(
+        rendered.try_build_with_input_hashes(|_| Err::<[u8; 32], _>("missing")),
+        Err(nix_derivation::InputResolutionError::Resolve { path, error: "missing" }) if path == dep
+    ));
+}
+
+#[test]
 fn build_uses_final_output_declarations_and_collects_inputs_before_hashing() {
     let tool = path(1, "compiler");
     let producer = path(2, "dep.drv");

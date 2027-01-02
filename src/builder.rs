@@ -267,13 +267,13 @@ impl DerivationBuilder {
         &self.outputs
     }
 
-    /// Return explicit input derivations. Tracked values add their inputs at build time.
+    /// Return explicit input derivations. Use [`Self::render`] to include tracked inputs.
     #[must_use]
     pub fn input_derivations(&self) -> &BTreeMap<StorePath, InputDerivation> {
         &self.input_derivations
     }
 
-    /// Return explicit sources. Tracked values add their inputs at build time.
+    /// Return explicit sources. Use [`Self::render`] to include tracked sources.
     #[must_use]
     pub fn input_sources(&self) -> &BTreeSet<StorePath> {
         &self.input_sources
@@ -383,12 +383,35 @@ impl DerivationBuilder {
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<crate::InputDerivationHash>,
     {
-        let mut derivation = self.into_derivation()?;
-        derivation.try_fill_output_paths(resolve)?;
-        Ok(ValidatedDerivation(derivation))
+        self.render()?.try_build_with_input_hashes(resolve)
     }
 
-    fn into_derivation(mut self) -> Result<Derivation, Error> {
+    /// Render tracked values, merge their dependencies with explicit inputs
+    /// and check the recipe's structure without requesting input hashes.
+    ///
+    /// This lets a store load the complete set of input derivations before
+    /// providing a synchronous resolver. Finishing the recipe reuses the
+    /// rendered values.
+    ///
+    /// ```
+    /// use nix_derivation::{Argument, DerivationBuilder, StorePath};
+    ///
+    /// let dep = StorePath::from_parts([1; 20], "dep.drv")?;
+    /// let rendered = DerivationBuilder::new("example", "x86_64-linux", "/bin/sh")
+    ///     .argument(Argument::input(dep.clone(), "out"))
+    ///     .input_addressed_output("out")
+    ///     .render()?;
+    /// assert!(rendered.input_derivations().contains_key(&dep));
+    ///
+    /// // A store can fetch the inputs here, outside the resolver.
+    /// let hashes = std::collections::BTreeMap::from([(dep, [2; 32])]);
+    /// let drv = rendered.try_build_with_input_hashes(|path| {
+    ///     hashes.get(path).copied().ok_or("missing input hash")
+    /// })?;
+    /// assert!(drv.resolved_output("out").unwrap().path.is_some());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn render(mut self) -> Result<RenderedDerivation, Error> {
         // Drop generated bindings when editing removes an output or changes
         // its addressing mode. Keep ordinary, explicitly edited values.
         for (name, path) in self.original_bindings {
@@ -443,13 +466,58 @@ impl DerivationBuilder {
             let bytes = value.render_bytes(&mut drv, &key)?;
             drv.environment.insert(key, bytes);
         }
-        Ok(drv)
+        drv.validate_structure()?;
+        Ok(RenderedDerivation(drv))
     }
 }
 
 impl From<Derivation> for DerivationBuilder {
     fn from(derivation: Derivation) -> Self {
         Self::from_derivation(derivation)
+    }
+}
+
+/// A structurally checked recipe with complete inputs and pending output paths.
+///
+/// [`DerivationBuilder::render`] produces this read-only intermediate value.
+/// Finish it with [`Self::try_build_with_input_hashes`] before
+/// serializing the recipe or computing its store identity.
+#[derive(Debug, Clone)]
+#[must_use = "finish the rendered recipe to calculate its output paths"]
+pub struct RenderedDerivation(Derivation);
+
+impl RenderedDerivation {
+    /// Logical store directory used when rendering paths.
+    #[must_use]
+    pub fn store_dir(&self) -> &StoreDir {
+        self.0.store_dir()
+    }
+
+    /// Explicit and tracked input derivations, including nested requests.
+    #[must_use]
+    pub fn input_derivations(&self) -> &BTreeMap<StorePath, InputDerivation> {
+        self.0.input_derivations()
+    }
+
+    /// Explicit and tracked source paths.
+    #[must_use]
+    pub fn input_sources(&self) -> &BTreeSet<StorePath> {
+        self.0.input_sources()
+    }
+
+    /// Calculate output paths using a fallible lookup of input derivation
+    /// modulo hashes. Reuses the values rendered by [`DerivationBuilder::render`].
+    pub fn try_build_with_input_hashes<F, E, H>(
+        self,
+        resolve: F,
+    ) -> Result<ValidatedDerivation, crate::InputResolutionError<E>>
+    where
+        F: FnMut(&StorePath) -> Result<H, E>,
+        H: Into<crate::InputDerivationHash>,
+    {
+        let mut derivation = self.0;
+        derivation.try_fill_output_paths(resolve)?;
+        Ok(ValidatedDerivation(derivation))
     }
 }
 

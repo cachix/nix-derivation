@@ -45,7 +45,9 @@ pub mod structured_attrs;
 mod write;
 
 pub use argument::{Argument, BuilderValue};
-pub use builder::{DerivationBuilder, ExportReferencesGraph, OutputSpec, ValidatedDerivation};
+pub use builder::{
+    DerivationBuilder, ExportReferencesGraph, OutputSpec, RenderedDerivation, ValidatedDerivation,
+};
 pub use derived_path::{
     DerivedPath, DrvOutput, DrvOutputParseError, NamedOutputs, OutputName, OutputSelection,
     SingleDerivedPath,
@@ -1172,12 +1174,12 @@ impl Derivation {
         Ok(())
     }
 
+    // Called only on the structurally checked recipe held by RenderedDerivation.
     fn try_fill_output_paths<F, E, H>(&mut self, resolve: F) -> Result<(), InputResolutionError<E>>
     where
         F: FnMut(&StorePath) -> Result<H, E>,
         H: Into<InputDerivationHash>,
     {
-        self.validate_structure()?;
         if matches!(
             self.derivation_type()?,
             DerivationType::InputAddressed | DerivationType::Deferred
