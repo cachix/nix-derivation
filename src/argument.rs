@@ -1,7 +1,8 @@
 //! Dependency-aware values for derivation builders.
 
 use crate::{
-    DerivationBuilder, Error, InputDerivation, MAX_DYNAMIC_INPUT_DEPTH, StorePath, store_path,
+    DerivationBuilder, Error, InputDerivation, MAX_DYNAMIC_INPUT_DEPTH, StoreDir, StorePath,
+    ValidatedDerivation, store_path,
 };
 
 /// A command or environment value that carries its store dependencies.
@@ -16,9 +17,7 @@ use crate::{
 /// let headers = StorePath::from_parts([1; 20], "headers")?;
 /// let drv = DerivationBuilder::new("example", "x86_64-linux", "/bin/cc")
 ///     .input_addressed_output("out")
-///     .try_argument(Argument::concat([
-///         "-I".into(), Argument::source(headers.clone()), "/include".into(),
-///     ]))?
+///     .try_argument(Argument::source(headers.clone()).prefix("-I").suffix("/include"))?
 ///     .argument("-o")
 ///     .try_argument(Argument::output("out"))?
 ///     .build()?;
@@ -26,6 +25,7 @@ use crate::{
 /// # Ok::<(), nix_derivation::Error>(())
 /// ```
 #[derive(Clone, Debug)]
+#[must_use]
 pub struct Argument(Vec<Part>);
 
 #[derive(Clone, Debug)]
@@ -36,7 +36,9 @@ enum Part {
         base: StorePath,
         chain: Vec<String>,
         declared_path: Option<StorePath>,
+        producer_store: Option<StoreDir>,
     },
+    InvalidPathBinding,
     Output(String),
 }
 
@@ -51,17 +53,17 @@ impl Argument {
         Self(vec![Part::Source(path)])
     }
 
-    /// Refer to an output of another derivation. Each name before the last
-    /// selects a generated derivation. Requests sharing a prefix are merged.
-    ///
-    /// Pass the output path declared by the producing recipe if known.
-    /// For an unresolved output, pass `None` to emit a downstream placeholder.
-    /// Using a path from a realisation cache would make recipe identity depend
-    /// on the state of that cache.
-    pub fn input_output(
+    /// Request one output of another derivation by its `.drv` path.
+    /// Renders a downstream placeholder unless [`Self::with_path`] supplies a path.
+    pub fn input(base: StorePath, name: impl Into<String>) -> Self {
+        Self::input_chain(base, [name])
+    }
+
+    /// Request the last output in a chain, following each earlier output as
+    /// a generated derivation. Requests sharing a prefix are merged.
+    pub fn input_chain(
         base: StorePath,
         chain: impl IntoIterator<Item = impl Into<String>>,
-        declared_path: Option<StorePath>,
     ) -> Self {
         Self(vec![Part::Input {
             base,
@@ -71,13 +73,69 @@ impl Argument {
                 .take(MAX_DYNAMIC_INPUT_DEPTH + 2)
                 .map(Into::into)
                 .collect(),
-            declared_path,
+            declared_path: None,
+            producer_store: None,
         }])
+    }
+
+    /// Use a validated producer's declared output path, or a downstream
+    /// placeholder if that path is unknown. The output must exist and the
+    /// consuming builder must use the same logical store.
+    pub fn from_output(producer: &ValidatedDerivation, name: &str) -> Result<Self, Error> {
+        let output = producer.resolved_output(name).ok_or_else(|| {
+            Error::InvalidDerivation(format!(
+                "undeclared output {name:?} on {:?}",
+                producer.name()
+            ))
+        })?;
+        Ok(Self(vec![Part::Input {
+            base: producer.drv_path(),
+            chain: vec![name.to_owned()],
+            declared_path: output.path.map(|path| path.into_owned()),
+            producer_store: Some(producer.store_dir().clone()),
+        }]))
+    }
+
+    /// Supply the concrete path declared by the producer for [`Self::input`]
+    /// or [`Self::input_chain`]. Using a cached realisation would make recipe
+    /// identity depend on cache state.
+    ///
+    /// The builder rejects this binding unless there is exactly one input
+    /// and its path has not already been supplied or inferred.
+    pub fn with_path(mut self, path: StorePath) -> Self {
+        let mut inputs = self
+            .0
+            .iter_mut()
+            .filter(|part| matches!(part, Part::Input { .. }));
+        match (inputs.next(), inputs.next()) {
+            (
+                Some(Part::Input {
+                    declared_path,
+                    producer_store: None,
+                    ..
+                }),
+                None,
+            ) if declared_path.is_none() => *declared_path = Some(path),
+            _ => return Self(vec![Part::InvalidPathBinding]),
+        }
+        self
     }
 
     /// Refer to an output already declared on this builder by its placeholder.
     pub fn output(name: impl Into<String>) -> Self {
         Self(vec![Part::Output(name.into())])
+    }
+
+    /// Prepend literal bytes without a separator.
+    pub fn prefix(mut self, value: impl Into<Vec<u8>>) -> Self {
+        self.0.insert(0, Part::Literal(value.into()));
+        self
+    }
+
+    /// Append literal bytes without a separator.
+    pub fn suffix(mut self, value: impl Into<Vec<u8>>) -> Self {
+        self.0.push(Part::Literal(value.into()));
+        self
     }
 
     /// Join values without inserting a separator.
@@ -98,7 +156,16 @@ impl Argument {
                     base,
                     chain,
                     declared_path,
+                    producer_store,
                 } => {
+                    if let Some(store) = producer_store
+                        && &store != builder.store_dir()
+                    {
+                        return Err(Error::InvalidDerivation(format!(
+                            "producer store {store} differs from builder store {}",
+                            builder.store_dir()
+                        )));
+                    }
                     if !base.is_derivation() {
                         return Err(store_path::Error::NotADerivation { path: base }.into());
                     }
@@ -115,6 +182,12 @@ impl Argument {
                         .or_default()
                         .insert_output_chain(chain)?;
                     bytes.extend(rendered.into_bytes());
+                }
+                Part::InvalidPathBinding => {
+                    return Err(Error::InvalidDerivation(
+                        "with_path requires a single input without a supplied or inferred path"
+                            .into(),
+                    ));
                 }
                 Part::Output(name) => {
                     if !builder.outputs().contains_key(&name) {

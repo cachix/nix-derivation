@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use nix_derivation::{
-    Argument, DerivationBuilder, Error, InputDerivation, MAX_DYNAMIC_INPUT_DEPTH, StoreDir,
-    StorePath, ValidatedDerivation, store_path,
+    Argument, CAHash, DerivationBuilder, Error, InputDerivation, InputDerivationHash,
+    MAX_DYNAMIC_INPUT_DEPTH, OutputSpec, StoreDir, StorePath, ValidatedDerivation, store_path,
 };
 
 fn path(id: u8, name: &str) -> StorePath {
@@ -17,16 +17,17 @@ fn tracked_values_produce_the_same_recipe_as_explicit_inputs() {
     let headers = path(3, "headers-dev");
     let base = DerivationBuilder::new_in_store(dir.clone(), "example", "x", "/unused")
         .input_addressed_output("out");
-    let executable = Argument::concat([Argument::source(tool.clone()), "/bin/cc".into()]);
+    let executable = Argument::source(tool.clone()).suffix("/bin/cc");
     let tracked = base
         .clone()
         .try_executable(executable)
         .unwrap()
-        .try_argument(Argument::concat([
-            "-I".into(),
-            Argument::input_output(headers_drv.clone(), ["dev"], Some(headers.clone())),
-            "/include".into(),
-        ]))
+        .try_argument(
+            Argument::input(headers_drv.clone(), "dev")
+                .with_path(headers.clone())
+                .prefix("-I")
+                .suffix("/include"),
+        )
         .unwrap()
         .try_environment(
             "flags",
@@ -60,16 +61,107 @@ fn tracked_values_produce_the_same_recipe_as_explicit_inputs() {
 }
 
 #[test]
+fn from_output_uses_declared_paths_in_the_producers_store() {
+    let dir = StoreDir::new("/alt/store").unwrap();
+    let base = DerivationBuilder::new_in_store(dir.clone(), "producer", "x", "/builder");
+    for (name, producer) in [
+        (
+            "dev",
+            base.clone().input_addressed_output("dev").build().unwrap(),
+        ),
+        (
+            "out",
+            base.output("out", OutputSpec::Fixed(CAHash::Text([7; 32])))
+                .build()
+                .unwrap(),
+        ),
+    ] {
+        let output = producer.resolved_output(name).unwrap().path.unwrap();
+        let arg = Argument::from_output(&producer, name).unwrap();
+        let consumer = DerivationBuilder::new_in_store(dir.clone(), "consumer", "x", "/builder")
+            .try_argument(arg.clone())
+            .unwrap();
+        assert_eq!(consumer.arguments(), [dir.render_path(&output)]);
+        assert_eq!(
+            consumer.input_derivations()[&producer.drv_path()],
+            InputDerivation::new([name])
+        );
+        assert!(consumer.input_sources().is_empty());
+        assert!(Argument::from_output(&producer, "missing").is_err());
+        assert!(
+            DerivationBuilder::new("other", "x", "/builder")
+                .try_argument(arg)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn from_output_preserves_deferred_dependencies_until_resolution() {
+    let producer = DerivationBuilder::new("producer", "x", "/builder")
+        .input_addressed_output("out")
+        .input_derivation(path(1, "dep.drv"), InputDerivation::new(["out"]))
+        .build_with_input_hashes(|_| InputDerivationHash::Deferred)
+        .unwrap();
+    let arg = Argument::from_output(&producer, "out").unwrap();
+    let consumer = DerivationBuilder::new("consumer", "x", "/builder")
+        .input_addressed_output("out")
+        .try_argument(arg.suffix("/bin"))
+        .unwrap()
+        .try_environment("TOOL", Argument::input(producer.drv_path(), "out"))
+        .unwrap()
+        .build_with_input_hashes(|_| InputDerivationHash::Deferred)
+        .unwrap();
+    let placeholder = store_path::downstream_placeholder(&producer.drv_path(), ["out"]).unwrap();
+    assert_eq!(consumer.arguments(), [format!("{placeholder}/bin")]);
+    assert_eq!(consumer.environment()["TOOL"], placeholder.as_bytes());
+    let resolved = consumer
+        .try_resolve_dynamic_inputs(|request| {
+            assert_eq!(request.components(), (&producer.drv_path(), vec!["out"]));
+            Ok::<_, ()>(path(2, "tool"))
+        })
+        .unwrap();
+    assert_eq!(resolved.arguments(), [format!("{}/bin", path(2, "tool"))]);
+}
+
+#[test]
+fn with_path_requires_one_manual_input() {
+    let builder = DerivationBuilder::new("example", "x", "/builder").input_addressed_output("out");
+    let producer = builder.clone().build().unwrap();
+    let input = Argument::input(producer.drv_path(), "out");
+    let known = path(2, "declared");
+    for invalid in [
+        Argument::source(known.clone()),
+        Argument::concat([input.clone(), input.clone()]),
+        input.with_path(known.clone()),
+        Argument::from_output(&producer, "out").unwrap(),
+    ] {
+        assert!(
+            builder
+                .clone()
+                .try_argument(invalid.with_path(known.clone()))
+                .is_err()
+        );
+    }
+    let nested = Argument::input_chain(path(3, "base.drv"), ["generated", "dev"])
+        .prefix("-I")
+        .with_path(known.clone())
+        .suffix("/include");
+    let drv = builder.try_argument(nested).unwrap().build().unwrap();
+    assert_eq!(drv.arguments(), [format!("-I{known}/include")]);
+}
+
+#[test]
 fn shared_dynamic_inputs_merge_and_resolve_across_fields() {
     let base = path(1, "base.drv");
-    let dev = Argument::input_output(base.clone(), ["generated", "dev"], None);
-    let out = Argument::input_output(base.clone(), ["generated", "out"], None);
+    let dev = Argument::input_chain(base.clone(), ["generated", "dev"]);
+    let out = Argument::input_chain(base.clone(), ["generated", "out"]);
     let drv = DerivationBuilder::new("example", "x", "/builder")
         .input_addressed_output("out")
         .input_derivation(base.clone(), InputDerivation::new(["manual"]))
-        .try_executable(Argument::concat([out.clone(), "/bin/cc".into()]))
+        .try_executable(out.clone().suffix("/bin/cc"))
         .unwrap()
-        .try_argument(Argument::concat([dev.clone(), "/lib".into()]))
+        .try_argument(dev.clone().suffix("/lib"))
         .unwrap()
         .try_environment("DEV", dev)
         .unwrap()
@@ -184,16 +276,12 @@ fn tracked_values_reject_invalid_bindings() {
     assert!(builder().try_argument(Argument::output("missing")).is_err());
     assert!(
         builder()
-            .try_argument(Argument::input_output(
-                path(1, "source"),
-                ["out"],
-                Some(path(2, "out"))
-            ))
+            .try_argument(Argument::input(path(1, "source"), "out").with_path(path(2, "out")))
             .is_err()
     );
     assert!(
         builder()
-            .try_argument(Argument::input_output(path(1, "base.drv"), ["*"], None))
+            .try_argument(Argument::input(path(1, "base.drv"), "*"))
             .is_err()
     );
 }

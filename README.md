@@ -99,10 +99,7 @@ fn main() -> Result<(), Error> {
     let source = StorePath::from_parts([1; 20], "source")?;
     let drv = DerivationBuilder::new("copy", "x86_64-linux", "/bin/cp")
         .input_addressed_output("out")
-        .try_argument(Argument::concat([
-            Argument::source(source.clone()),
-            "/data".into(),
-        ]))?
+        .try_argument(Argument::source(source.clone()).suffix("/data"))?
         .try_argument(Argument::output("out"))?
         .build()?;
     assert!(drv.input_sources().contains(&source));
@@ -110,11 +107,19 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-For another derivation's output, use
-`Argument::input_output(drv_path, ["generated", "dev"], None)`. This records
-a request for `dev` on the derivation produced by `generated` and renders a
-downstream placeholder. For an output whose producer declares a concrete
-path, supply `Some(path)`. Shared prefixes merge with existing requests.
+Use `.prefix("-I").suffix("/include")` to turn an output into a compiler
+flag, or `Argument::concat` to combine several dependencies.
+
+| What you have | Argument |
+| --- | --- |
+| Validated producer in the same logical store | `Argument::from_output(&producer, "dev")?` |
+| Derivation path and an unresolved output | `Argument::input(drv_path, "out")` |
+| Derivation path and a declared output path | `Argument::input(drv_path, "dev").with_path(path)` |
+| Output of a generated derivation | `Argument::input_chain(drv_path, ["generated", "dev"])` |
+
+`from_output` uses the declared path when available and a downstream
+placeholder otherwise. Supply input hashes as described below.
+Requests with shared prefixes merge automatically.
 Use `InputDerivation::insert_output_chain` to merge a request directly.
 Declare explicit inputs before attaching arguments, since `input_derivation`
 replaces the full request for a producer.
