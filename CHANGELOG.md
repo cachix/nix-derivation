@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.8.1] - 2027-01-02
 
 ### Added
 
@@ -203,6 +203,7 @@ All notable changes to this project are documented in this file.
 
 - Initial release.
 
+[0.8.1]: https://github.com/cachix/nix-derivation/releases/tag/0.8.1
 [0.8.0]: https://github.com/cachix/nix-derivation/releases/tag/0.8.0
 [0.7.0]: https://github.com/cachix/nix-derivation/releases/tag/0.7.0
 [0.6.1]: https://github.com/cachix/nix-derivation/releases/tag/0.6.1
